@@ -302,5 +302,13 @@ Anchors and intended edits:
   `e67a472ace2dd1cf8ef99a4568096dfe1a4b28846e5bd15e54ee454f047b300d` unchanged; `app.data`
   SHA-256 `d51ec539…` unchanged; artifact digest `4278618c…`. Offline tests: 35 pass. Browser
   suite: 30 records pass in ~31 s (Chromium). Archive pack: 21,384,036 bytes (~20.4 MiB).
+- Deployed on 2026-12-26 via GitHub Actions run `51959268141` (workflow_dispatch on commit
+  `ad74ff0`), all jobs green. Independent `verify.py live` verified 111 fetched resources
+  (50,455,691 bytes) against the live `version.json`; live Chromium checks passed for native
+  boot, SW install (105 cached entries, wasm `application/wasm`), relative and full encoded
+  `?file=` auto-load using `/slides/26-09-30.pdf`, 404 error UI, and mobile
+  `?view=mobile&file=/slides/template.pdf`. The `builds` release asset was downloaded, restored
+  and statically verified. A subsequent `sync.py check` returned `changed=false` because the
+  exact archive marker exists.
 - These numbers are historical evidence, not constants; future syncs derive their own
   `version.json` and logs.

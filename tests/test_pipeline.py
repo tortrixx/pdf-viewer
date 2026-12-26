@@ -496,6 +496,7 @@ class LocalHttpWebsiteTests(FixtureCase):
         live = verify.verify_live_once(base, version["build_id"])
         self.assertTrue(live["ok"])
         self.assertEqual(live["build_id"], version["build_id"])
+        self.assertEqual(live["upstream_build_id"], version["upstream"]["build_id"])
         self.assertEqual(
             live["files_verified"],
             len(core.parse_sw((site / "sw.js").read_text())["entries"]) + len(core.EXTRA_RESOURCES) + 1,

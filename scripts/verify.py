@@ -346,7 +346,7 @@ def verify_live_once(site_url: str, expected_build: str) -> dict:
         "ok": True,
         "site_url": site_url,
         "build_id": expected_build,
-        "upstream_build_id": parsed["build_id"],
+        "upstream_build_id": upstream.get("build_id"),
         "files_verified": len(entries) + len(extras) + 1,  # + sw.js
         "bytes_verified": total + len(sw_bytes),
         "mib": round((total + len(sw_bytes)) / (1024 * 1024), 2),
