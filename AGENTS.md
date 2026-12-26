@@ -387,18 +387,22 @@ Anchors and intended edits:
   and left deploy+archive skipped; run `51960038470` with `rollback_to=1.6.0+e1c154c73240`
   restored the archived asset, re-ran the browser suite, redeployed the same verified artifact,
   passed full live verification, and left the `builds` release untouched (newest 3 retention).
-- The deployed build commit `ad74ff0` is followed by `f50cc06` (live-reporting/test/docs fixes)
-  and `8103a80` (deployment evidence). That deployed artifact remains `1.6.0+e1c154c73240` /
-  digest `4278618c…` until a new authorized run.
-- The stabilization audit on branch `audit/stabilization-2026-12-26` changed the adapter comment,
-  core helpers, live verifier, workflow guards and docs; it did not push or deploy. A fresh local
-  candidate built from `.work/raw` is `1.6.0+7ace08038c1b`, digest
+- The previous deployed artifact `1.6.0+e1c154c73240` / digest `4278618c…` (commits `ad74ff0`,
+  `f50cc06`, `8103a80`) was superseded by run `51965772748`; its archive remains in the release
+  as the older rollback build.
+- The stabilization audit (merged commits `7bb0386` and `3d70a9d`) was pushed to `origin/main` and
+  validated by real Actions run `51965772748` on 2026-12-26 (workflow_dispatch on `3d70a9d`), all
+  jobs green: build-and-test, deploy and archive. The preflight reported `changed=true` only
+  because the adapter fingerprint changed. Candidate: `1.6.0+7ace08038c1b`, digest
   `55dc246eb35bcc61ef5be04fdc3af85710b30a06f3f5b46b29341e74b52c55ec`, 113 files / 50,483,293
   bytes (105 precache, 5 OCR extras), adapter fingerprint `1f01a4a8…`; its `adapter.modified`
-  lists `sw.js`. Offline suite: 42 pass. Static verify passes; Chromium suite: 30 records pass
-  (30.3 s). The updated `verify.py live` also re-verified the **existing** production deployment
-  read-only (112 resources / 50,455,691 bytes including `.nojekyll`, digest `4278618c…`); no new
-  deployment or archive was made. The first authorized workflow after merge is expected to
-  rebuild/redeploy because the adapter fingerprint changed.
+  lists `sw.js`. The build job ran 42 offline tests and 30 Chromium records (58.1 s in CI);
+  deploy preflight matched the recorded outputs, and live verification fetched 112 resources /
+  50,455,690 bytes including `.nojekyll` and reproduced the candidate digest. The archive job
+  recorded `pdf-viewer-1.6.0+7ace08038c1b-55dc246e…tar.gz` (21,384,078 bytes; GitHub asset
+  digest `sha256:250adc2…`) beside the previous archive in the `builds` release. The new asset
+  was downloaded and `archive.py restore` passed (113 files / 50,483,293 bytes, static verify
+  included). `AUTO_UPDATE` remains unset (weekly updates enabled); the paused-schedule path and
+  the failure-recovery paths have not yet been exercised on real Actions.
 - These numbers are historical evidence, not constants; future syncs derive their own
   `version.json` and logs.
