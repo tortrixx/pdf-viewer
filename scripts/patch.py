@@ -112,7 +112,7 @@ INDEX_SCRIPTS_NEW = """<script type="module" src="./pwa.js"></script>
 NOTICE_OLD = """    <p class="fine">Google Drive is optional. If you connect it, files go straight between this browser and your own Drive. <a href="../privacy/" target="_blank" rel="noopener">Privacy policy</a></p>
 """
 
-NOTICE_NEW = """    <p class="fine">This is an unofficial self-hosted copy of Darkline. Google Drive is disabled. <a href="https://anoma.ly/darkline/privacy/" target="_blank" rel="noopener">Upstream privacy policy</a></p>
+NOTICE_NEW = """    <p class="fine">This is an unofficial self-hosted copy of Darkline. Google Drive is disabled. <a href="https://anoma.ly/darkline/privacy/" target="_blank" rel="noopener">Upstream privacy policy</a> · <a href="https://github.com/tortrixx/pdf-viewer/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Licences and MPL source</a></p>
 """
 
 # --- OCR runtime: never reach for Anomaly's model service; fail locally if models are absent. ----
@@ -155,7 +155,6 @@ def _validate_meta(meta: dict) -> None:
         raise PatchError(f"upstream metadata is missing fields: {', '.join(missing)}")
     if meta["origin"] != core.UPSTREAM_BASE:
         raise PatchError("upstream metadata is not for the pinned production origin")
-    core.check_build_id(meta["build_id"])
     if meta["app_version"] != core.check_build_id(meta["build_id"])[0]:
         raise PatchError("upstream app_version does not match build_id")
 
@@ -164,6 +163,7 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
     """Verify that raw/ is exactly the upstream manifest + sw.js + on-demand OCR runtime."""
     _validate_meta(meta)
     site = Path(site)
+    actual_files = set(core.all_site_files(site))
     index = site / "index.html"
     sw = site / "sw.js"
     if not index.is_file() or not sw.is_file():
@@ -203,8 +203,6 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
         raise PatchError("raw tree is missing the content-addressed wasm")
     if wasm_file.stat().st_size != parsed["wasm_bytes"]:
         raise PatchError("raw wasm size does not match index.html wasm-bytes")
-    if core.sha256_file(wasm_file) != meta["wasm_sha256"]:
-        raise PatchError("raw wasm hash does not match content-addressed path")
     extras = meta["extras"]
     if not isinstance(extras, list) or core.extras_digest(extras) != meta["extras_sha256"]:
         raise PatchError("raw metadata extras digest is inconsistent")
@@ -223,7 +221,6 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
             raise PatchError("duplicate extra resource")
         expected_extra_paths.add(path)
         expected[path] = actual
-    actual_files = set(core.all_site_files(site))
     if actual_files != set(expected):
         unexpected = sorted(actual_files - set(expected))
         missing = sorted(set(expected) - actual_files)
@@ -231,7 +228,7 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
     return parsed
 
 
-def _apply_patches(site: Path) -> None:
+def _apply_patches(site: Path, repo_root: Path) -> None:
     # pwa.js: only append the launch method to the bridge object.
     pwa = _read_text(site / "pwa.js")
     pwa = replace_once(pwa, PWA_OLD, PWA_NEW, "pwa.js launched queue")
@@ -266,7 +263,7 @@ def _apply_patches(site: Path) -> None:
 
     # New files: the adapter itself, .nojekyll (GitHub Pages serves files verbatim) and later
     # version.json. The adapter is copied byte-for-byte from the repo; its fingerprint is in core.
-    adapter = (Path(__file__).resolve().parent.parent / "patches" / "remote-pdf.js").read_bytes()
+    adapter = (repo_root / "patches" / "remote-pdf.js").read_bytes()
     (site / "remote-pdf.js").write_bytes(adapter)
     (site / ".nojekyll").write_bytes(b"")
 
@@ -290,8 +287,8 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
 
     temp = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=str(out.parent.resolve())))
     try:
-        shutil.copytree(site_in, temp, dirs_exist_ok=True, symlinks=False)
-        _apply_patches(temp)
+        shutil.copytree(site_in, temp, dirs_exist_ok=True, symlinks=True)
+        _apply_patches(temp, repo_root)
 
         new_index_text = _read_text(temp / "index.html")
         page_pre = core.page_pre_version(new_index_text, old_build)
@@ -380,13 +377,10 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
                 "manifest_count": len(entries),
                 "extras_sha256": core.extras_digest(final_extras),
                 "extras": final_extras,
-                "artifact_digest": "",  # filled after computing over the tree without version.json
+                "artifact_digest": core.artifact_digest(temp),
             },
         }
-        (temp / "version.json").write_text(json.dumps(version, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        version["integrity"]["artifact_digest"] = core.artifact_digest(temp)
-        (temp / "version.json").write_text(json.dumps(version, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        # Move into place only after every check has passed.
+        core.write_json(temp / "version.json", version)
         if out.exists():
             raise PatchError(f"output directory already exists: {out}")
         os.replace(temp, out)

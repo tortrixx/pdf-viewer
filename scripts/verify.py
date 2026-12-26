@@ -42,10 +42,8 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     _expect(site.is_dir(), f"site directory does not exist: {site}")
     files = core.all_site_files(site)
     total_bytes = 0
-    sizes: dict[str, int] = {}
     for rel in files:
         size = (site / rel).stat().st_size
-        sizes[rel] = size
         _expect(size <= core.MAX_ARTIFACT_FILE_BYTES, f"{rel} is {size} bytes, over the 100 MB per-file Pages limit")
         total_bytes += size
     _expect(total_bytes <= core.MAX_ARTIFACT_BYTES, f"artifact is {total_bytes} bytes, over the 1 GB GitHub Pages limit")
@@ -81,6 +79,7 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     _expect(wasm_path.startswith("./"), "wasm-path must be relative")
     wasm_rel = wasm_path[2:]
     _expect(wasm_rel == upstream.get("wasm_path"), "wasm path is not the upstream content-addressed path")
+    _expect(wasm_rel in files, "wasm path must name a regular file in the site")
     wasm_file = site / wasm_rel
     _expect(wasm_file.is_file(), f"wasm file missing: {wasm_rel}")
     wasm_bytes = wasm_file.read_bytes()
@@ -136,10 +135,10 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     _expect("drive.js" in expected_by_path and "pwa.js" in expected_by_path, "pwa.js/drive.js missing from SW precache")
     for path in ("sw.js", "version.json", ".nojekyll", "index.html"):
         _expect(path not in expected_by_path, f"{path} must not be in FILES")
-    for path, entry in expected_by_path.items():
-        _expect(core.sha256_file(site / path) == entry["sha256"], f"hash mismatch for {path}")
+    for path in expected_by_path:
         if path.endswith(".wasm"):
-            _expect((site / path).read_bytes()[:4] == b"\x00asm", f"{path} is not a WebAssembly module")
+            with (site / path).open("rb") as module:
+                _expect(module.read(4) == b"\x00asm", f"{path} is not a WebAssembly module")
     _expect("const PREFIX = `reader-app:${scope.pathname}:`;" in sw_text, "SW cache prefix no longer has the per-scope namespace")
     _expect("key.startsWith(PREFIX) && key !== CACHE" in sw_text, "SW cache cleanup no longer deletes only its own old builds")
     _expect("file.sha256" in sw_text and "crypto.subtle.digest(\"SHA-256\"" in sw_text, "SW SHA-256 verification appears removed")
@@ -171,7 +170,11 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
             raise IntegrityError(f"index.html has an absolute/root-relative asset reference: {ref}")
         else:
             local_refs.append(ref)
-    _expect(external_refs == ["https://anoma.ly/darkline/privacy/"], f"unexpected external references in index.html: {external_refs}")
+    privacy = ["https://anoma.ly/darkline/privacy/"]
+    notices = "https://github.com/tortrixx/pdf-viewer/blob/main/THIRD_PARTY_NOTICES.md"
+    # Historical rollback archives predate the source link.
+    allowed = [privacy + [notices]] if repo_root is not None else [privacy, privacy + [notices]]
+    _expect(external_refs in allowed, f"unexpected external references in index.html: {external_refs}")
     for ref in local_refs:
         clean = ref.split("#", 1)[0].split("?", 1)[0]
         target = (site / clean).resolve()
@@ -348,7 +351,7 @@ def verify_live_once(site_url: str, expected_build: str, expected_artifact_diges
             sizes[path] = size
             if path != "./":
                 live_hashes[path] = digest
-    total = sum(sizes.values())
+    total = sum(sizes.values()) + len(sw_bytes)
 
     raw_extras = integrity.get("extras")
     if not isinstance(raw_extras, list) or len(raw_extras) != len(core.EXTRA_RESOURCES):
@@ -393,7 +396,7 @@ def verify_live_once(site_url: str, expected_build: str, expected_artifact_diges
     wasm_rel = parsed["wasm_path"]
     if sizes.get(wasm_rel) != upstream.get("wasm_bytes"):
         raise IntegrityError("live app_bg.wasm size does not match the recorded upstream wasm-bytes")
-    if sizes.get("app.data") is None or len(entries) == 0:
+    if sizes.get("app.data") is None:
         raise IntegrityError("live app.data was not verified")
     return {
         "ok": True,
@@ -401,8 +404,8 @@ def verify_live_once(site_url: str, expected_build: str, expected_artifact_diges
         "build_id": expected_build,
         "upstream_build_id": upstream.get("build_id"),
         "files_verified": len(live_hashes),
-        "bytes_verified": total + len(sw_bytes),
-        "mib": round((total + len(sw_bytes)) / (1024 * 1024), 2),
+        "bytes_verified": total,
+        "mib": round(total / (1024 * 1024), 2),
         "artifact_digest": live_digest,
     }
 

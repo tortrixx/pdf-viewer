@@ -183,15 +183,12 @@ class ServerState:
     other_origin: str = ""
     hits: dict[str, int] = field(default_factory=dict)
     pdf_gets: list[str] = field(default_factory=list)
+    release_slow_pdf: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def hit(self, key: str) -> None:
         with self.lock:
             self.hits[key] = self.hits.get(key, 0) + 1
-
-    def get_hits(self, key: str) -> int:
-        with self.lock:
-            return self.hits.get(key, 0)
 
     def reset(self) -> None:
         with self.lock:
@@ -347,16 +344,13 @@ class TestHandler(BaseHTTPRequestHandler):
                 if name == "slow.pdf":
                     # Let the native app boot and install its listener before the bytes arrive;
                     # exercises the late-fetch branch of the launched queue race.
-                    time.sleep(3.0)
+                    if not state.release_slow_pdf.wait(45):
+                        self._not_found()
+                        return
                 with state.lock:
                     state.pdf_gets.append(path)
                 case = state.pdfs[name]
                 self._send(200, case.data, "application/pdf")
-                return
-            if name in ("test.pdf",):
-                with state.lock:
-                    state.pdf_gets.append(path)
-                self._send(200, state.pdfs[name].data, "application/pdf")
                 return
             self._not_found()
             return
@@ -404,7 +398,6 @@ class Runner:
         self.other_thread = threading.Thread(target=self.other_server.serve_forever, daemon=True)
         self.other_thread.start()
         other_port = self.other_server.server_address[1]
-        self.other_port = other_port
         self.other_origin = f"http://127.0.0.1:{other_port}"
         self.state = ServerState(site=self.site, pdfs=self.pdfs, other_origin=self.other_origin)
         self.server = QuietServer(("127.0.0.1", 0), type("MainHandler", (TestHandler,), {"state": self.state}))
@@ -413,9 +406,9 @@ class Runner:
         self.port = self.server.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         self.base = f"{self.origin}/pdf-viewer/"
-        self.build_id = json.loads((self.site / "version.json").read_text())["build_id"]
-        self.manifest_count = json.loads((self.site / "version.json").read_text())["integrity"]["manifest_count"]
-        self.all_requests: list[str] = []
+        version = core.read_json(self.site / "version.json")
+        self.build_id = version["build_id"]
+        self.manifest_count = version["integrity"]["manifest_count"]
         self.external_requests: list[str] = []
         self.console: list[tuple[str, str]] = []
         self.page_errors: list[str] = []
@@ -472,7 +465,6 @@ class Runner:
 
     def attach(self, page) -> None:
         def on_request(req):
-            self.all_requests.append(req.url)
             parsed = urllib.parse.urlsplit(req.url)
             if parsed.scheme in ("http", "https") and f"{parsed.scheme}://{parsed.netloc}" not in (self.origin, self.other_origin):
                 self.external_requests.append(req.url)
@@ -579,18 +571,6 @@ class Runner:
         self.check("rendered pixels", count >= threshold, f"only {count} pixels of {color} (threshold {threshold}) in {filename}")
         return count, path
 
-    def dismiss_notice(self, page, *, timeout: float = 30.0) -> None:
-        try:
-            page.locator("#notice-go").wait_for(state="visible", timeout=int(timeout * 1000))
-            page.locator("#notice-go").click()
-            page.locator("#notice").wait_for(state="hidden", timeout=5000)
-        except Exception:
-            pass
-
-    def assert_no_error_overlay(self, page) -> None:
-        txt = self.shadow_text(page)
-        self.check("no error overlay", "Couldn't open this PDF" not in txt and "Try again" not in txt, f"unexpected error overlay: {txt[-300:]}")
-
 
 def test_native_ui_local_open(r: Runner, browser) -> None:
     ctx = r.new_context(browser, dismiss_notice=False)
@@ -654,6 +634,7 @@ def test_sw_isolation_offline(r: Runner, browser) -> None:
             break
         page.wait_for_timeout(300)
     expected_cache = f"reader-app:/pdf-viewer/:{r.build_id}"
+    r.check("SW registration scope", page.evaluate("async () => (await navigator.serviceWorker.ready).scope") == r.base)
     r.check("build cache exists", expected_cache in keys, str(keys))
     r.check("stale cache for same scope removed", "reader-app:/pdf-viewer/:stale" not in keys, str(keys))
     r.check("other app cache preserved", "reader-app:/other-app/:keep" in keys, str(keys))
@@ -782,26 +763,20 @@ def test_auto_load_desktop(r: Runner, browser) -> None:
     r.state.reset()
     slow_url = r.viewer_url(r.pdf_url("slow.pdf"))
     page.goto(slow_url, wait_until="load", timeout=60_000)
-    home_seen = False
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        snap = r.ar(page)
-        if "slow.pdf" in snap and "1 / 2" in snap:
-            break
-        if "Open a PDF" in snap:
-            home_seen = True
-        page.wait_for_timeout(100)
+    try:
+        r.wait_ar(page, lambda s: "Open a PDF" in s, label="home before slow PDF")
+    finally:
+        r.state.release_slow_pdf.set()
     r.wait_ar(page, lambda s: "slow.pdf" in s and "1 / 2" in s, timeout=30, label="slow PDF after listener")
     page.wait_for_timeout(800)
     count, shot = r.screenshot_and_count(page, "desktop-auto-slow-race.png", r.pdfs["slow.pdf"].color)
     r.check("slow PDF: error overlay absent", "Couldn't open this PDF" not in r.shadow_text(page))
-    r.record("slow fetch racing listener still opens the PDF", f"home visible before file={home_seen}; {count} pixels; screenshot={shot}")
+    r.record("slow fetch racing listener still opens the PDF", f"home visible before file; {count} pixels; screenshot={shot}")
     ctx.close()
 
 
-def error_case(r: Runner, page, url: str, code: str, *, target: str | None, direct: bool, label: str, reset: bool = True) -> dict:
-    if reset:
-        r.state.reset()
+def error_case(r: Runner, page, url: str, code: str, *, target: str | None, direct: bool, label: str) -> dict:
+    r.state.reset()
     page.goto(url, wait_until="load", timeout=60_000)
     info = r.error_card(page, code)
     r.check(f"{label}: clear title/message", "Couldn't open this PDF" in info["text"] and len(info["text"].strip()) > 40, info["text"][:300])
@@ -811,6 +786,7 @@ def error_case(r: Runner, page, url: str, code: str, *, target: str | None, dire
         r.check(f"{label}: direct source link present", info["direct"] == target, f"expected {target}, got {info['direct']}")
         r.check(f"{label}: direct link is same-origin https/http and new-tab safe", info["direct"] is not None and info["direct"].startswith(r.origin + "/") and info["directTarget"] == "_blank", str(info))
     else:
+        r.check(f"{label}: no slides request", not any(path.startswith("/slides/") for path in r.state.hits.copy()), str(r.state.hits))
         r.check(f"{label}: no direct link for unsafe target", info["direct"] is None, str(info["direct"]))
     r.check(f"{label}: no cross-origin request", not r.external_requests, str(r.external_requests[-5:]))
     r.check(f"{label}: other origin untouched", r.other_state.hits.get("other-origin.pdf", 0) == 0, str(r.other_state.hits))
@@ -827,10 +803,10 @@ def test_errors_and_security(r: Runner, browser) -> None:
     r.check("404 reached the server", r.state.count_pdf("/slides/missing.pdf") == 0 and r.state.hits.get("/slides/missing.pdf", 0) >= 1)
     error_case(r, page, r.viewer_url("/slides/not-a-pdf.pdf"), "not-pdf", target=r.origin + "/slides/not-a-pdf.pdf", direct=True, label="text/html response")
     info = error_case(r, page, r.viewer_url("/slides/fake-magic.pdf"), "not-pdf", target=r.origin + "/slides/fake-magic.pdf", direct=True, label="HTML with PDF content-type")
+    shot = r.artifact("desktop-error-fake-magic.png", page.screenshot(full_page=False))
     r.check("fake magic error mentions not a PDF", "not a PDF" in info["text"], info["text"])
     info = error_case(r, page, r.viewer_url("/slides/not-a-pdf.txt"), "not-pdf", target=r.origin + "/slides/not-a-pdf.txt", direct=True, label="text/plain non-PDF response")
     r.check("non-PDF response error explains the PDF rejection", "did not return a PDF" in info["text"] or "not a PDF" in info["text"], info["text"])
-    shot = r.artifact("desktop-error-fake-magic.png", page.screenshot(full_page=False))
     r.record("404 / HTML / fake-PDF errors handled with safe direct links", f"screenshot={shot}")
 
     # Redirects: neither cross-origin nor same-origin redirects are followed. redirect:error prevents
@@ -861,16 +837,11 @@ def test_errors_and_security(r: Runner, browser) -> None:
         ("encoded dot-dot segment", "/slides/%2e%2e/test.pdf", "bad-path"),
     ]
     for label, value, code in cases:
-        if "%2F" in value or "%2e" in value:
-            # The value here already contains the literal percent-escape to be decoded by ?file=.
-            url = r.base + "?file=" + urllib.parse.quote(value, safe="")
-        else:
-            url = r.viewer_url(value)
+        url = r.viewer_url(value)
         error_case(r, page, url, code, target=None, direct=False, label=label)
     error_case(r, page, r.viewer_url("/slides/test.pdf").replace("file=", "file=/slides/test.pdf&file="), "duplicate-file-parameter", target=None, direct=False, label="duplicate file parameter")
     error_case(r, page, r.base + "?file=", "invalid-file", target=None, direct=False, label="empty file parameter")
     error_case(r, page, r.base + "?file=/slides/%ZZ.pdf", "invalid-file", target=None, direct=False, label="malformed percent encoding")
-    r.check("invalid targets caused no PDF request", r.state.pdf_gets == [], str(r.state.pdf_gets))
     r.record("dangerous URLs, credential URLs, duplicate/empty/malformed params rejected before fetch", f"{len(cases) + 3} cases; no request reached a PDF")
 
     # Size limits: Content-Length alone and actual streamed bytes (no Content-Length).

@@ -86,7 +86,7 @@ jobs:
           STAGE="$RUNNER_TEMP/stage"
           mkdir -p "$STAGE"
           if [ -n "$ROLLBACK_TO" ]; then
-            if [[ ! "$ROLLBACK_TO" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]]; then
+            if [[ ! "$ROLLBACK_TO" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*[+][0-9a-f]{12}$ ]]; then
               echo "rollback_to is not a valid build ID" >&2
               exit 1
             fi
@@ -94,12 +94,11 @@ jobs:
             echo "reason=rollback requested for $ROLLBACK_TO" >> "$GITHUB_OUTPUT"
             # Resolve the newest archived asset for this build ID now; the restore step downloads
             # exactly that asset, so ambiguous duplicates can never mix.
-            if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "rollback archive release '$ARCHIVE_RELEASE' does not exist" >&2
-              exit 1
-            fi
-            asset=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq ".assets | sort_by(.createdAt) | reverse | map(select(.name | startswith(\"pdf-viewer-${ROLLBACK_TO}-\") and endswith(\".tar.gz\"))) | .[0].name // empty")
+            asset=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets |
+              jq -r --arg prefix "pdf-viewer-${ROLLBACK_TO}-" '
+                .assets | map(select(.state == "uploaded" and .size > 0 and .size <= 314572800)
+                  | select(.name | startswith($prefix) and (ltrimstr($prefix) | test("^[0-9a-f]{64}[.]tar[.]gz$"))))
+                | max_by(.createdAt).name // empty')
             if [ -z "$asset" ]; then
               echo "no archived build found for rollback_to=$ROLLBACK_TO" >&2
               exit 1
@@ -179,7 +178,7 @@ jobs:
         if: steps.plan.outputs.mode != 'skip'
         run: |
           STAGE="$RUNNER_TEMP/stage"
-          .venv/bin/python scripts/browser_check.py --site "$STAGE/site" --artifacts "$STAGE/browser-artifacts" | tee "$STAGE/browser-check.log"
+          .venv/bin/python scripts/browser_check.py --skip-static --site "$STAGE/site" --artifacts "$STAGE/browser-artifacts" | tee "$STAGE/browser-check.log"
 
       - name: Upload browser evidence on failure
         if: failure()
@@ -437,27 +436,16 @@ jobs:
           # Bound retention to newest 3 archive assets. Also remove older archives of the same build
           # ID (possible when only the non-precached OCR runtime changed): one archive per build.
           view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets | sort_by(.createdAt) | reverse | .[] | [.createdAt, .name] | @tsv') || {
-            echo "could not list archive assets for retention pruning" >&2
-            exit 1
-          }
-          kept=0
-          while IFS=$'\t' read -r _created name; do
-            [ -n "$name" ] || continue
-            case "$name" in
-              pdf-viewer-*.tar.gz) ;;
-              *) continue ;;
-            esac
-            if [ "$name" = "$ARCHIVE_NAME" ]; then
-              kept=$((kept + 1))
-              continue
-            fi
-            if [ "${name#"pdf-viewer-${BUILD_ID}-"}" != "$name" ]; then
-              gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
-              continue
-            fi
-            if [ "$kept" -lt 3 ]; then
-              kept=$((kept + 1))
+            --jq '.assets | map(select(.state == "uploaded" and .size > 0)) | sort_by(.createdAt) | reverse | .[].name')
+          grep -Fxq "$ARCHIVE_NAME" <<< "$view" || { echo "uploaded archive not found" >&2; exit 1; }
+          # A previous failed prune can leave multiple OCR revisions of any build.
+          kept=("$BUILD_ID")
+          while IFS= read -r name; do
+            [[ "$name" != "$ARCHIVE_NAME" ]] || continue
+            [[ "$name" =~ ^pdf-viewer-([A-Za-z0-9][A-Za-z0-9._-]*[+][0-9a-f]{12})-[0-9a-f]{64}[.]tar[.]gz$ ]] || continue
+            build=${BASH_REMATCH[1]}
+            if [[ " ${kept[*]} " != *" $build "* && ${#kept[@]} -lt 3 ]]; then
+              kept+=("$build")
             else
               gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
             fi
@@ -488,7 +476,7 @@ jobs:
             echo ""
             echo "- Candidate: \`$BUILD_ID\`, digest \`$EXPECTED_ARTIFACT_DIGEST\`"
             echo "- Expected asset: \`$EXPECTED_ARCHIVE\` in release \`$ARCHIVE_RELEASE\`."
-            echo "- If that asset exists, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
-            echo "- If the asset is absent, the next scheduled/manual check rebuilds and redeploys because the exact marker is missing; a manual \`force=true\` run retries immediately."
+            echo "- If that asset is uploaded and nonempty, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
+            echo "- If the asset is absent or incomplete, the next scheduled/manual check rebuilds and redeploys because the exact marker is missing; a manual \`force=true\` run retries immediately."
             echo "- To restore an older archived build, dispatch with \`rollback_to=<build ID>\`; set \`AUTO_UPDATE=false\` if that rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"

@@ -33,16 +33,16 @@ Only the following web files are adapted; everything else in the web tree, inclu
 `app.js`, `app.data`, `app_bg.wasm`, the plugin/sign/spell WASM modules, fonts, locales and
 upstream licence files, is byte-identical to the synced upstream build:
 
-- `pwa.js` — added `__readerPwa.launch(name, bytes)`, a three-line queue-add to the existing
+- `pwa.js` — added `__readerPwa.launch(name, bytes)`, an entry point for the existing
   `launched` queue used by PWA file launches. Existing launchQueue, update and cache logic is
   untouched.
 - `drive.js` — Google OAuth is restricted to Anomaly's own hosts; on this self-hosted origin
-  Drive operations reject locally with a clear message before any Google request. See §5.
+  Drive operations reject locally with a clear message before any Google request. See §7.
 - `ocr/ocr-storage.js` — the OCR model base is changed from
   `https://anoma.ly/release/darkline/files/` to the same-origin `../models/`. OCR models are not
   distributed here; see §6.
 - `index.html` — loads the new `remote-pdf.js` module, replaces the first-visit notice's Drive /
-  `../privacy/` fine print with an unofficial-copy notice and the upstream privacy link, and is
+  `../privacy/` fine print with an unofficial-copy notice and links to upstream privacy and these notices, and is
   re-stamped with the local build ID.
 - Added: `remote-pdf.js` (URL loader and error UI), `.nojekyll`, `version.json` (provenance and
   integrity record). `sw.js` is re-generated with the new file hashes and local build ID.
@@ -93,20 +93,22 @@ completeness and are not claimed as shipped here.
 `06bf3b3954bfc3e1cb9c308fe35df6369350efb4cb5e8cd3503945ac247a36bf`, 201,919 bytes) is an
 upstream web side-module. It is built from Rune's MIT-licensed `tools/spell-wasm` wrapper and the
 **MPL-2.0** crate `spellbook` 0.4.2. The web output did not carry an MPL notice or a source link;
-this mirror adds them:
+the first-visit notice in new builds links here. The source is available below.
 
 - Licence: [`licenses/third-party/MPL-2.0.txt`](licenses/third-party/MPL-2.0.txt)
 - Rune wrapper source: [`licenses/sources/spell-wasm/`](licenses/sources/spell-wasm/)
 - spellbook 0.4.2 source: the original crate archive
   [`licenses/sources/spellbook-0.4.2.crate`](licenses/sources/spellbook-0.4.2.crate) (checksum
-  `0d204abc…` in `CRATE_SHA256SUMS`, matching Rune's `tools/spell-wasm/Cargo.lock`) and an
+  `0d204abc…` matching Rune's `tools/spell-wasm/Cargo.lock`) and an
   extracted source tree under [`licenses/sources/spellbook-0.4.2/`](licenses/sources/spellbook-0.4.2/)
   (the archive additionally contains the crate's own tests/fixtures).
 - Upstream source URLs: <https://github.com/anomalyco/rune/tree/892bf014b868f1ff94fcc1f7cd89a0034f00f3ae/tools/spell-wasm>
   and <https://crates.io/crates/spellbook/0.4.2> / <https://github.com/helix-editor/spellbook>
 
-The module bytes are unmodified. The included source form is offered to satisfy MPL-2.0 §3.1;
-if you redistribute a modified spell module, keep the MPL notice and make your modified source
+The module bytes are unmodified. The source offer addresses [MPL-2.0 §§3.1–3.2](https://www.mozilla.org/en-US/MPL/2.0/).
+The source association rests on the upstream dependency lock and the module hash. We have
+not reproduced the binary from source. Production sync stops when the module digest changes.
+If you redistribute a modified spell module, keep the MPL notice and make your modified source
 available in the same way.
 
 ## 5. Other JS/WASM crates
@@ -147,7 +149,8 @@ Notes on specific entries:
 - `rune-svg 0.0.1` is `MIT AND BSD-3-Clause`; Rune's MIT and BSD-3-Clause notices are included.
 - `rune-text-fonts 0.0.1` is `MIT AND OFL-1.1`; the Inter and IBM Plex Mono OFL notices are included.
 
-**Known gap:** neither Darkline nor Rune ships a full per-crate NOTICE bundle with copyright
+**Known gaps.** The ISC and BSD-3-Clause templates contain placeholder copyright lines.
+They do not supply the individual authors’ notices. Neither Darkline nor Rune ships a full per-crate NOTICE bundle with copyright
 lines and every licence file for the prebuilt web output. We did not rebuild the WASM to
 regenerate one. The crate list above, the standard licences, and the bundled notices are
 reproduced; for a specific crate's copyright line or additional notice, consult that exact
@@ -179,7 +182,7 @@ manifest, Apache-2.0 text, and the OCR module's dependency notices.
 
 The original `drive.js` falls back to Anomaly's public Google OAuth client on any hostname. This
 mirror does not use it on a third-party origin: `clientId()` returns empty outside
-`anoma.ly`/`dev.anoma.ly`, and sign-in/open/upload fail locally with "Google Drive is not
+`anoma.ly`/`www.anoma.ly`/`dev.anoma.ly`, and sign-in/open/upload fail locally with "Google Drive is not
 available in this self-hosted viewer." before loading any Google script. Google Drive is a
 separate optional service, not a third-party asset distributed here. The `google-client-id`
 meta is pinned empty and checked by patch/verification; enabling Drive would require a deliberate
@@ -191,8 +194,9 @@ fork with your own OAuth client and adapters (the original Google scopes `drive.
 - All web LICENSE/NOTICE files shipped by upstream are preserved unchanged; do not delete
   `assets/LICENSE_*`, `assets/LICENSE-cmaps.txt`, `assets/DancingScript-OFL.txt` or
   `fonts/LICENSE-*.txt` from the mirrored site.
-- `licenses/acknowledgements.tsv` was extracted from the live `app.data`; see the
-  project's initial report for the extraction byte offsets (1,386,391–1,405,043 in the initial
-  upstream `app.data`).
+- The acknowledgements and dependency versions above describe `1.6.0+ef2f808b8ca7`.
+  Automatic sync preserves files listed in the upstream manifest but does not regenerate
+  this inventory, verify every licence or copy this repository’s full notice bundle into
+  the site archive. Keep this notice and the linked sources available with any redistribution.
 - No claim of endorsement by Anomaly is made. Do not imply that Anomaly operates or supports
   this deployment.

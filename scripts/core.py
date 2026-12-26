@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import html
 import json
-import os
 import re
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urljoin, urlsplit
@@ -248,7 +247,7 @@ def extract_meta(index_text: str, name: str) -> str:
 
 
 def check_build_id(build_id: str) -> tuple[str, str]:
-    match = BUILD_ID_RE.match(build_id)
+    match = BUILD_ID_RE.fullmatch(build_id)
     if not match:
         raise IntegrityError(f"unexpected build ID format: {build_id!r}")
     return match.group(1), match.group(2)
@@ -292,7 +291,7 @@ def verify_upstream_build(index_text: str, sw_text: str) -> dict:
         raise IntegrityError("index.html wasm-path is not relative")
     rel_wasm = wasm_path[2:]
     expected_wasm_digest = rel_wasm.split("/")[1] if rel_wasm.startswith("wasm/") else ""
-    if not SHA256_RE.match(expected_wasm_digest) or not rel_wasm.endswith("/app_bg.wasm"):
+    if not SHA256_RE.match(expected_wasm_digest) or rel_wasm != f"wasm/{expected_wasm_digest}/app_bg.wasm":
         raise IntegrityError("index.html wasm-path is not content-addressed as wasm/<sha256>/app_bg.wasm")
     by_path = {e["path"]: e for e in parsed["entries"]}
     if rel_wasm not in by_path or by_path[rel_wasm]["sha256"] != expected_wasm_digest:
@@ -340,36 +339,29 @@ def is_served_asset(path: str) -> bool:
 
 def served_files(site_dir: Path) -> list[dict]:
     """Every file the SW precache should contain, in the upstream order, with SHA-256 and type."""
-    site_dir = Path(site_dir)
-    found: list[dict] = []
-    for dirpath, dirnames, filenames in os.walk(site_dir):
-        dirnames.sort()
-        for name in sorted(filenames):
-            full = Path(dirpath) / name
-            if full.is_symlink():
-                raise IntegrityError(f"symlink not allowed in site: {full.relative_to(site_dir)}")
-            rel = full.relative_to(site_dir).as_posix()
-            if not full.is_file():
-                raise IntegrityError(f"non-regular file in site: {rel}")
-            if not is_served_asset(rel):
-                continue
-            validate_manifest_path(rel)
-            found.append({"path": rel, "sha256": sha256_file(full), "type": type_for(rel)})
-    found.sort(key=lambda e: e["path"])
-    return found
+    return [
+        {"path": validate_manifest_path(rel), "sha256": sha256_file(site_dir / rel), "type": type_for(rel)}
+        for rel in all_site_files(site_dir) if is_served_asset(rel)
+    ]
 
 
 def all_site_files(site_dir: Path) -> list[str]:
-    """All regular files in a site tree, as sorted POSIX relative paths; rejects symlinks."""
-    site_dir = Path(site_dir)
-    out: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(site_dir):
-        dirnames.sort()
-        for name in sorted(filenames):
-            full = Path(dirpath) / name
-            if full.is_symlink() or not full.is_file():
-                raise IntegrityError(f"non-regular file in site: {full}")
-            out.append(full.relative_to(site_dir).as_posix())
+    """Enumerate regular files without following links or skipping unreadable directories."""
+    out = []
+    pending = [Path(site_dir)]
+    while pending:
+        directory = pending.pop()
+        if directory.is_symlink():
+            raise IntegrityError(f"symlink not allowed in site: {directory}")
+        for path in directory.iterdir():
+            if path.is_symlink():
+                raise IntegrityError(f"symlink not allowed in site: {path}")
+            if path.is_dir():
+                pending.append(path)
+            elif path.is_file():
+                out.append(path.relative_to(site_dir).as_posix())
+            else:
+                raise IntegrityError(f"non-regular file in site: {path}")
     return sorted(out)
 
 

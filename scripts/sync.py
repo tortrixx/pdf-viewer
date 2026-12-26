@@ -90,6 +90,7 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _read_limited(response, max_bytes: int, url: str) -> bytes:
+    declared = None
     length_header = response.headers.get("Content-Length")
     if length_header and length_header.strip().isdigit():
         declared = int(length_header.strip())
@@ -105,6 +106,8 @@ def _read_limited(response, max_bytes: int, url: str) -> bytes:
         if total > max_bytes:
             raise SyncError(f"{url}: response exceeds the {max_bytes}-byte limit")
         chunks.append(chunk)
+    if declared is not None and total != declared:
+        raise SyncError(f"{url}: received {total} bytes, expected {declared}")
     return b"".join(chunks)
 
 
@@ -171,6 +174,10 @@ def collect_snapshot(opener: urllib.request.OpenerDirector, nonce: str) -> dict:
         # Most often a deploy is switching index.html and sw.js at different instants. Treat it as
         # a move and retry; after the bounded attempts sync.py reports it as an upstream failure.
         raise UpstreamChanged(f"upstream index/sw did not form a valid coherent build: {exc}") from exc
+    # Only this module has corresponding MPL source in licenses/sources/.
+    spell = [e["sha256"] for e in parsed["entries"] if e["path"].startswith("spell.") and e["path"].endswith(".wasm")]
+    if spell != ["06bf3b3954bfc3e1cb9c308fe35df6369350efb4cb5e8cd3503945ac247a36bf"]:
+        raise IntegrityError("spell module changed: review MPL source and THIRD_PARTY_NOTICES.md before syncing")
     extras: dict[str, bytes] = {}
     for path in core.EXTRA_RESOURCES:
         url = _append_query(_extra_url(path), "check", f"{nonce}-{len(extras)}")
@@ -204,8 +211,7 @@ def _same_snapshot(a: dict, b: dict) -> bool:
     return (
         a["index"] == b["index"]
         and a["sw"] == b["sw"]
-        and {k: core.sha256_bytes(v) for k, v in a["extras"].items()}
-        == {k: core.sha256_bytes(v) for k, v in b["extras"].items()}
+        and a["extras"] == b["extras"]
     )
 
 
@@ -242,8 +248,6 @@ def validate_required_coverage(parsed: dict) -> None:
     for prefix in REQUIRED_PREFIXES:
         if not any(p.startswith(prefix) for p in paths):
             raise IntegrityError(f"upstream manifest is missing the {prefix}* asset group")
-    if not any(p.startswith("spell.") and p.endswith(".wasm") for p in paths):
-        raise IntegrityError("upstream manifest is missing the spell-check module")
 
 
 def _download_tree(snapshot: dict, out: Path, opener: urllib.request.OpenerDirector, nonce: str) -> dict:
@@ -252,7 +256,6 @@ def _download_tree(snapshot: dict, out: Path, opener: urllib.request.OpenerDirec
     validate_required_coverage(parsed)
     out.mkdir(parents=True, exist_ok=False)
     total = 0
-    count = 0
     # index.html is the FILES "./" entry; use the same bytes as the snapshot, verified against it.
     index_bytes = snapshot["index"]
     if core.sha256_bytes(index_bytes) != entries[0]["sha256"]:
@@ -270,7 +273,6 @@ def _download_tree(snapshot: dict, out: Path, opener: urllib.request.OpenerDirec
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         total += len(data)
-        count += 1
         if total > core.MAX_UPSTREAM_TOTAL_BYTES:
             raise SyncError(f"upstream download exceeded {core.MAX_UPSTREAM_TOTAL_BYTES} bytes")
     (out / "sw.js").write_bytes(snapshot["sw"])
@@ -297,7 +299,7 @@ def _download_tree(snapshot: dict, out: Path, opener: urllib.request.OpenerDirec
     wasm_file = out / parsed["wasm_path"]
     if not wasm_file.is_file() or wasm_file.stat().st_size != parsed["wasm_bytes"]:
         raise UpstreamChanged("downloaded app_bg.wasm size does not match index.html wasm-bytes")
-    return {"files": count + 1, "bytes": total}
+    return {"bytes": total}
 
 
 def _github_get(path: str) -> dict | list:
@@ -377,8 +379,8 @@ def release_mapping(app_version: str) -> dict:
         return base
 
 
-def sync_upstream(out: Path, meta_path: Path, *, repo_root: Path, release_info: bool = True) -> dict:
-    """Download a consistent upstream tree + metadata into `out` atomically."""
+def sync_upstream(out: Path, meta_path: Path, *, release_info: bool = True) -> dict:
+    """Stage a consistent upstream tree and its metadata before publishing either."""
     out = Path(out)
     meta_path = Path(meta_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -432,8 +434,15 @@ def sync_upstream(out: Path, meta_path: Path, *, repo_root: Path, release_info: 
             # Move the verified tree, then the metadata, into place.
             if out.exists():
                 raise SyncError(f"output directory appeared during sync: {out}")
-            os.replace(temp_out, out)
-            core.write_json(meta_path, meta)
+            with tempfile.TemporaryDirectory(dir=meta_path.parent) as staging:
+                staged_meta = Path(staging) / "upstream.json"
+                core.write_json(staged_meta, meta)
+                os.replace(temp_out, out)
+                try:
+                    os.replace(staged_meta, meta_path)
+                except OSError:
+                    os.replace(out, temp_out)
+                    raise
             shutil.rmtree(temp, ignore_errors=True)
             return meta
         except (UpstreamChanged, SyncError) as exc:
@@ -481,7 +490,7 @@ def _get_public(url: str, *, max_bytes: int = 4 * 1024 * 1024, attempts: int = 3
     raise SyncError(f"could not read {url}: {last}")
 
 
-def fetch_deployed(site_url: str, opener: urllib.request.OpenerDirector | None = None) -> dict:
+def fetch_deployed(site_url: str) -> dict:
     """Read and verify the live site's version.json/index/sw relationship.
 
     `version.json` travels inside the deployed artifact: it is the single deployed-version record.
@@ -548,6 +557,8 @@ def evaluate_update(upstream: dict, deployed: dict, adapter: dict) -> dict:
     ver = deployed["version"]
     live_up = ver.get("upstream") or {}
     live_adapter = ver.get("adapter") or {}
+    if not isinstance(live_up, dict) or not isinstance(live_adapter, dict):
+        return {"changed": True, "reason": "malformed upstream or adapter record", "upstream": current}
     checks: list[tuple[bool, str]] = [
         (deployed.get("build_id") == ver.get("build_id"), "deployed build_id"),
         (live_up.get("build_id") == current["build_id"], "upstream build_id"),
@@ -584,8 +595,10 @@ def find_verified_archive(build_id: str, artifact_digest: str, *, repo: str | No
     except Exception as exc:
         return {"verified": False, "reason": f"archive release lookup failed: {str(exc)[:160]}"}
     assets = release.get("assets", []) if isinstance(release, dict) else []
-    names = [a.get("name") for a in assets if isinstance(a, dict)]
-    if expected in names:
+    if isinstance(assets, list) and any(
+        isinstance(a, dict) and a.get("name") == expected and a.get("state") == "uploaded"
+        and isinstance(a.get("size"), int) and a["size"] > 0 for a in assets
+    ):
         return {"verified": True, "repo": repo, "release": core.ARCHIVE_RELEASE, "asset": expected}
     return {"verified": False, "reason": f"expected archived asset not found in {core.ARCHIVE_RELEASE}: {expected}"}
 
@@ -667,7 +680,6 @@ def main(argv: list[str] | None = None) -> int:
     p_sync = sub.add_parser("sync", help="download and verify a coherent upstream raw tree")
     p_sync.add_argument("--out", required=True, type=Path)
     p_sync.add_argument("--meta", required=True, type=Path)
-    p_sync.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     p_sync.add_argument("--no-release-info", action="store_true")
 
     args = parser.parse_args(argv)
@@ -686,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(plan, indent=2, ensure_ascii=False))
             print(f"check: changed={str(plan['changed']).lower()} — {plan['reason']}", file=sys.stderr)
             return 0
-        meta = sync_upstream(args.out, args.meta, repo_root=args.repo_root, release_info=not args.no_release_info)
+        meta = sync_upstream(args.out, args.meta, release_info=not args.no_release_info)
         print(json.dumps({
             "build_id": meta["build_id"],
             "files": meta["manifest_count"],

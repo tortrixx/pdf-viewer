@@ -101,7 +101,7 @@ function resolveTarget(value) {
   if (parsed.origin !== location.origin) {
     throw new PdfLoadError("cross-origin", "This viewer only opens PDFs from its own origin.");
   }
-  if (parsed.search || parsed.hash) {
+  if (value.includes("?") || value.includes("#")) {
     throw new PdfLoadError("query-or-hash", "A PDF link must not include a query string or fragment.");
   }
   if (/%2f|%5c/i.test(parsed.pathname)) {
@@ -128,17 +128,9 @@ function resolveTarget(value) {
   if (!displayName || displayName.length > 255) {
     throw new PdfLoadError("bad-path", "The PDF filename is empty or too long.");
   }
-  // Rebuild from the normalized pathname, dropping any non-default formatting URL added.
-  let target;
-  try {
-    target = new URL(pathname, parsed.origin);
-  } catch {
-    throw new PdfLoadError("invalid-url", "The file parameter is not a valid URL.");
-  }
-  if (target.origin !== location.origin) {
-    throw new PdfLoadError("cross-origin", "This viewer only opens PDFs from its own origin.");
-  }
-  return { target, name: displayName };
+  // Assign the path directly. A second URL parse would treat a leading // as a host.
+  parsed.pathname = pathname;
+  return { target: parsed, name: displayName };
 }
 
 function hasPdfHeader(bytes) {
@@ -152,11 +144,11 @@ function hasPdfHeader(bytes) {
   return false;
 }
 
-async function readLimited(body, controller) {
+async function readLimited(body) {
   const reader = body.getReader();
   const chunks = [];
-  let head = new Uint8Array(0);
-  let headerChecked = false;
+  const head = new Uint8Array(PDF_HEADER_WINDOW);
+  let filled = 0;
   let total = 0;
   try {
     for (;;) {
@@ -165,29 +157,18 @@ async function readLimited(body, controller) {
       if (!value) continue;
       total += value.byteLength;
       if (total > MAX_FILE_BYTES) {
-        controller.abort();
         throw new PdfLoadError(
           "too-large",
           `The PDF is larger than the ${MAX_FILE_BYTES / (1024 * 1024)} MiB limit.`,
         );
       }
       chunks.push(value);
-      if (!headerChecked) {
-        // The %PDF- marker (if valid) must lie in the first 1024 bytes. Reject an octet-stream
-        // non-PDF as soon as that window is available instead of buffering a huge non-PDF.
-        const take = Math.min(value.byteLength, PDF_HEADER_WINDOW - head.length);
-        if (take > 0) {
-          const next = new Uint8Array(head.length + take);
-          next.set(head);
-          next.set(value.subarray(0, take), head.length);
-          head = next;
-        }
-        if (head.length >= PDF_HEADER_WINDOW) {
-          headerChecked = true;
-          if (!hasPdfHeader(head)) {
-            controller.abort();
-            throw new PdfLoadError("not-pdf", "The server response is not a PDF document.");
-          }
+      if (filled < head.length) {
+        const part = value.subarray(0, head.length - filled);
+        head.set(part, filled);
+        filled += part.length;
+        if (filled === head.length && !hasPdfHeader(head)) {
+          throw new PdfLoadError("not-pdf", "The server response is not a PDF document.");
         }
       }
     }
@@ -199,9 +180,6 @@ async function readLimited(body, controller) {
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
-  }
-  if (!headerChecked && !hasPdfHeader(bytes)) {
-    throw new PdfLoadError("not-pdf", "The server response is not a PDF document.");
   }
   return bytes;
 }
@@ -271,26 +249,20 @@ async function fetchPdf(target) {
         );
       }
     }
-    let bytes;
-    if (response.body && typeof response.body.getReader === "function") {
-      bytes = await readLimited(response.body, controller);
-    } else {
-      bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength > MAX_FILE_BYTES) {
-        throw new PdfLoadError(
-          "too-large",
-          `The PDF is larger than the ${MAX_FILE_BYTES / (1024 * 1024)} MiB limit.`,
-        );
-      }
+    if (!response.body?.getReader) {
+      throw new PdfLoadError("network", "This browser cannot stream the PDF download.");
     }
+    const bytes = await readLimited(response.body);
     if (bytes.byteLength === 0) {
       throw new PdfLoadError("not-pdf", "The server returned an empty file.");
     }
-    if (!hasPdfHeader(bytes)) {
+    if (bytes.length < PDF_HEADER_WINDOW && !hasPdfHeader(bytes)) {
       throw new PdfLoadError("not-pdf", "The server response is not a PDF document.");
     }
     return bytes;
   } catch (error) {
+    // Stop the body even when status, MIME or Content-Length failed before reading it.
+    controller.abort();
     if (error instanceof PdfLoadError) throw error;
     if (timedOut || error?.name === "AbortError") {
       throw new PdfLoadError("timeout", `Downloading the PDF took longer than ${FETCH_TIMEOUT_MS / 1000} seconds.`);

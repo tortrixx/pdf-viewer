@@ -101,18 +101,24 @@ class UpdateDecisionTests(FixtureCase):
             decision = sync.evaluate_update(snapshot, deployed, core.adapter_info(ROOT))
             self.assertTrue(decision["changed"])
 
+        for key in ("adapter", "upstream"):
+            deployed = {"ok": True, "version": {key: ["broken"]}}
+            self.assertTrue(sync.evaluate_update(snapshot, deployed, core.adapter_info(ROOT))["changed"])
+
     def test_archive_marker_resolves_only_the_exact_artifact(self) -> None:
         version = {"build_id": "1.2.3+abcdef123456", "integrity": {"artifact_digest": "a" * 64}}
         good = f"pdf-viewer-{version['build_id']}-{'a' * 64}.tar.gz"
 
         def fake_get(path: str):
             self.assertIn("/releases/tags/builds", path)
-            return {"assets": [{"name": "other.tar.gz"}, {"name": good}]}
+            return {"assets": [{"name": "other.tar.gz"}, {"name": good, "state": "uploaded", "size": 123}]}
 
         with mock.patch.object(sync, "_github_get", side_effect=fake_get):
             res = sync.find_verified_archive(version["build_id"], "a" * 64, repo="tortrixx/pdf-viewer")
         self.assertTrue(res["verified"])
         self.assertEqual(res["asset"], good)
+        with mock.patch.object(sync, "_github_get", return_value={"assets": [{"name": good, "state": "starter", "size": 0}]}):
+            self.assertFalse(sync.find_verified_archive(version["build_id"], "a" * 64)["verified"])
         # An archive for a different OCR revision (same build ID, different tree digest) is not proof.
         with mock.patch.object(sync, "_github_get", side_effect=fake_get):
             res = sync.find_verified_archive(version["build_id"], "b" * 64, repo="tortrixx/pdf-viewer")
@@ -201,13 +207,25 @@ def _fake_sync(trees_and_metas: list[tuple[dict, dict]], *, corrupt_path: str | 
 
 
 class SyncTests(FixtureCase):
+    def test_truncated_download_is_rejected(self) -> None:
+        response = io.BytesIO(b"abc")
+        response.headers = {"Content-Length": "9"}
+        with self.assertRaisesRegex(sync.SyncError, "received 3 bytes, expected 9"):
+            sync._read_limited(response, 16, "ocr.js")
+
+    def test_unreviewed_spell_module_blocks_snapshot(self) -> None:
+        tree, _ = support.make_upstream()
+        with mock.patch.object(sync, "fetch_url", side_effect=[tree["index.html"], tree["sw.js"]]):
+            with self.assertRaisesRegex(core.IntegrityError, "MPL source"):
+                sync.collect_snapshot(object(), "test")
+
     def test_successful_sync_downloads_the_whole_verified_tree(self) -> None:
         tree, meta = support.make_upstream()
         patches = _fake_sync([(tree, meta), (tree, meta)])
         out = self.td / "out"
         meta_path = self.td / "meta.json"
         with patches[0], patches[1], patches[2], patches[3]:
-            result = sync.sync_upstream(out, meta_path, repo_root=ROOT, release_info=False)
+            result = sync.sync_upstream(out, meta_path, release_info=False)
         self.assertEqual(result["build_id"], meta["build_id"])
         self.assertEqual(result["manifest_count"], meta["manifest_count"])
         self.assertEqual(result["sync_attempts"], 1)
@@ -225,7 +243,7 @@ class SyncTests(FixtureCase):
         meta_path = self.td / "meta.json"
         with patches[0], patches[1], patches[2], patches[3]:
             with self.assertRaises(sync.SyncError) as caught:
-                sync.sync_upstream(out, meta_path, repo_root=ROOT, release_info=False)
+                sync.sync_upstream(out, meta_path, release_info=False)
         self.assertIn("would not hold still", str(caught.exception))
         self.assertFalse(out.exists())
         self.assertFalse(meta_path.exists())
@@ -239,7 +257,7 @@ class SyncTests(FixtureCase):
         out = self.td / "out"
         meta_path = self.td / "meta.json"
         with patches[0], patches[1], patches[2], patches[3]:
-            result = sync.sync_upstream(out, meta_path, repo_root=ROOT, release_info=False)
+            result = sync.sync_upstream(out, meta_path, release_info=False)
         self.assertEqual(result["build_id"], b_meta["build_id"])
         self.assertEqual(result["sync_attempts"], 2)
         self.assertEqual((out / "index.html").read_bytes(), b_tree["index.html"])
@@ -254,7 +272,7 @@ class SyncTests(FixtureCase):
         meta_path = self.td / "meta.json"
         with patches[0], patches[1], patches[2], patches[3]:
             with self.assertRaises(sync.SyncError):
-                sync.sync_upstream(out, meta_path, repo_root=ROOT, release_info=False)
+                sync.sync_upstream(out, meta_path, release_info=False)
         self.assertFalse(out.exists())
         self.assertFalse(meta_path.exists())
         self.assertEqual(list(self.td.glob(".out.tmp-*")), [])
@@ -294,7 +312,7 @@ class SyncTests(FixtureCase):
                 patches = _fake_sync([(tree, meta)] * 6)
                 with patches[0], patches[1], patches[2], patches[3], mock.patch.object(core, "MAX_UPSTREAM_TOTAL_BYTES", budget):
                     with self.assertRaises(sync.SyncError) as caught:
-                        sync.sync_upstream(out, meta_path, repo_root=ROOT, release_info=False)
+                        sync.sync_upstream(out, meta_path, release_info=False)
                 self.assertIn("nothing was published", str(caught.exception))
                 self.assertFalse(out.exists())
                 self.assertFalse(meta_path.exists())
@@ -374,6 +392,15 @@ class PatchTests(FixtureCase):
         with self.assertRaises(patch.PatchError) as caught:
             patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
         self.assertIn("drive.js prepare", str(caught.exception))
+
+    def test_directory_links_rejected_before_copy_and_deploy(self) -> None:
+        _, meta, _, site, raw, _ = self.build_site()
+        for root in (raw, site):
+            (root / ".extra").symlink_to(self.td, target_is_directory=True)
+        with self.assertRaisesRegex(core.IntegrityError, "symlink"):
+            patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
+        with self.assertRaisesRegex(core.IntegrityError, "symlink"):
+            verify.verify_static(site)
 
     def test_tampered_raw_tree_is_refused(self) -> None:
         tree, meta = support.make_upstream()

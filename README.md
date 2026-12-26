@@ -9,67 +9,50 @@ proxy or database.
 > Innovations, Inc. "Darkline" and "Anomaly" are names/marks of their respective owners. See
 > [Upstream and licences](#upstream-and-licences).
 
-## Open the viewer
+## [Open the viewer](https://tortrixx.github.io/pdf-viewer/)
 
-**Live:** <https://tortrixx.github.io/pdf-viewer/>
-
-Without `file`, Darkline's native home screen, local file picker, editing UI and PWA behaviour are
-unchanged. With `file`, a same-origin PDF is fetched into the native viewer; build links with `URLSearchParams`:
+Open a local file from the native home screen, or link to a PDF on the same origin.
+Paths resolve from the origin root. For example, both links open the same slides.
 
 ```text
-https://tortrixx.github.io/pdf-viewer/?file=/slides/notes.pdf
-https://tortrixx.github.io/pdf-viewer/?file=https%3A%2F%2Ftortrixx.github.io%2Fslides%2Fnotes.pdf
+https://tortrixx.github.io/pdf-viewer/?file=/slides/26-09-30.pdf
+https://tortrixx.github.io/pdf-viewer/?file=https%3A%2F%2Ftortrixx.github.io%2Fslides%2F26-09-30.pdf
 ```
 
-### Same-origin rules
+- Use `URLSearchParams` to encode one `file` value. Avoid credentials, redirects, query
+  strings, fragments, dot segments and encoded path separators in the target URL.
+- The loader requests HTTP(S) without cookies or referrer. It requires a streaming HTTP 200
+  response, `application/pdf`, `application/x-pdf` or `application/octet-stream` and a `%PDF-`
+  marker in the first 1024 bytes. The limits
+  are 100 MiB and 60 seconds. A matching header cannot guarantee a readable document.
+- The loader does not persist PDF bytes. Reloading fetches the file again. The error
+  panel’s direct link opens a normal browser tab, where cookies and redirects can apply.
+- Use an origin you trust. The viewer runs upstream code with access to that origin.
+  The Service Worker uses a path-specific cache. Sites on the same origin share browser storage.
 
-- Must be same origin. Root-relative, origin-relative and full same-origin HTTP(S) values work.
-  Cross-origin URLs, credentials, other protocols, target query/fragment, dot segments and encoded
-  `/` or `\` in the decoded target value are refused before fetching (see [AGENTS.md](AGENTS.md)).
-- **No `.pdf` suffix is required.** Accept only HTTP 200 with content type `application/pdf`,
-  `application/x-pdf` or `application/octet-stream`, plus `%PDF-` in the first 1024 bytes.
-- Redirects, bodies over 100 MiB (Content-Length and counted stream), and downloads over 60 s are
-  refused. Requests omit credentials/referrer, use `no-store`, and PDFs never enter persistent
-  storage or the Service Worker cache.
-- Errors show an accessible shadow-DOM overlay with retry, a safe same-origin direct link (only
-  when the target was valid), and a viewer escape link.
+## Updates and recovery
 
-> Service Worker scope isolates the viewer's own precache; it is not a sandbox around same-origin
-> pages you choose to open. Upstream code is the trusted runtime; SHA-256 hashes are integrity
-> checks against the upstream manifest, not signatures.
+[Actions](https://github.com/tortrixx/pdf-viewer/actions/workflows/deploy.yml) checks for
+updates on Mondays at 09:00 Beijing time and on manual dispatch. Changed builds pass offline,
+static and Chromium checks before publication. Live verification precedes archiving the
+[newest three builds](https://github.com/tortrixx/pdf-viewer/releases/tag/builds).
+A changed spell module requires review of the corresponding MPL source.
 
-## Automatic updates
+Set the Actions repository variable `AUTO_UPDATE=false` to pause scheduled updates.
+To restore a build, run **Sync and deploy PDF Viewer** on main with its `rollback_to` build ID.
+Keep updates paused to stay on that build. Manual runs still work.
 
-Every **Monday at 09:00 Beijing time** (`0 1 * * 1`) and on manual dispatch, the workflow mirrors
-Darkline's **prebuilt production web build**, validates it against upstream `sw.js` hashes, applies
-the small adapter, and gates deployment on offline tests, static checks and Chromium tests. After
-Pages deployment, it checks build ID, full artifact digest, every precached/OCR file and `.nojekyll`
-live. Only then is a rollback archive recorded (newest three in [`builds`](https://github.com/tortrixx/pdf-viewer/releases/tag/builds));
-no upstream site files are committed, and deployed `version.json` is the sole version record.
-
-### Pause auto-updates and roll back
-
-1. Set repository variable `AUTO_UPDATE=false` (Settings → Secrets and variables → Actions →
-   Variables) to pause scheduled updates (enabled by default when unset or `true`). Paused runs skip before reading upstream; manual dispatches still work.
-2. Dispatch **Actions → Sync and deploy PDF Viewer → Run workflow** with
-   `rollback_to=<build ID>` from the archive release. Static checks and browser tests run before
-   deployment; full live verification runs after it (a failure is not an automatic rollback).
-3. Keep `AUTO_UPDATE=false` if the rollback should remain; otherwise the next scheduled run will
-   normally redeploy the newer upstream. Archived builds are the rollback source.
-
-A failed run is **not** an automatic rollback: Pages may already serve a newly deployed candidate
-when live verification fails. Inspect the run summary and
-[recovery rules](AGENTS.md#failure-handling-and-recovery). Archive cleanup failure can leave extra
-assets; no-change runs skip, so retry pruning with a manual dispatch and `force=true`.
+A failed live check may leave the new build online. Recovery is manual. Use `force=true`
+to rerun synchronization or retry archive cleanup. See the [recovery guide](AGENTS.md#failure-handling-and-recovery).
 
 ## Self-hosting
 
-Static files; no backend, proxy or custom headers. Creating a new repository from this tree is
-simpler than a fork (forks have restricted workflow permissions and Pages scheduling).
+Use a public repository with a `main` branch and GitHub Actions enabled.
 
 1. Edit `SITE_URL` in `.github/workflows/deploy.yml` and `DEFAULT_SITE_URL` in `scripts/core.py`;
    replace the `github.repository == 'tortrixx/pdf-viewer'` guards; keep `ARCHIVE_RELEASE`
-   (`builds`) consistent. `PROJECT_REPO` is the local-CLI fallback.
+   (`builds`) consistent. Update the `PROJECT_REPO` fallback and keep the notices URL in
+   `scripts/patch.py` and `scripts/verify.py` aligned with the sources you distribute.
 2. Set **Settings → Pages → Source** to **GitHub Actions**; allow the `github-pages` environment
    if it requires approval.
 3. Run the workflow once by `workflow_dispatch` (`force` redeploys an unchanged build).
@@ -80,13 +63,13 @@ Local checks and the full runbook are in [AGENTS.md](AGENTS.md).
 
 - OCR inference is unavailable: the five runtime files are mirrored, but models are not. The
   adapted runtime looks under same-origin `models/` and fails locally (no Anomaly request).
-- Google Drive is disabled on this origin; Anomaly's OAuth client is never configured or used.
-- Upstream registers a Service Worker only for desktop; mobile reading and `?file=` work without
-  offline caching.
+- Google Drive is disabled on this origin. The adapter blocks use of Anomaly’s OAuth client.
+- Only the desktop view registers a Service Worker. Mobile reading and `?file=` work
+  without one.
 - Browser tests use Chromium (desktop and touch mobile emulation). Firefox, Safari, plugins,
   signing, OCR/editing workflows and PWA install/file handling are not end-to-end tested.
-- GitHub Pages supplies no custom headers (upstream CSP/cache are not replicated), and GitHub can
-  disable scheduled workflows after 60 days of repository inactivity.
+- GitHub Pages supplies no custom headers (upstream CSP/cache are not replicated), and scheduled
+  workflows may be disabled after prolonged inactivity.
 - Prebuilt-WASM licensing gaps are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Upstream and licences
