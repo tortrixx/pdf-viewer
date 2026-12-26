@@ -1,0 +1,377 @@
+name: Sync and deploy PDF Viewer
+
+# Production site: https://tortrixx.github.io/pdf-viewer/
+# Mondays 01:00 UTC = 09:00 Beijing time. Manual runs can check, force a rebuild, or restore a
+# verified rollback archive. Only production anoma.ly is ever synchronized (never dev.anoma.ly).
+on:
+  schedule:
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and redeploy even if upstream and the adapter are unchanged"
+        required: false
+        type: boolean
+        default: false
+      rollback_to:
+        description: "Verified build ID to restore from the builds release archive (optional)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+defaults:
+  run:
+    # Explicit `shell: bash` makes GitHub run bash with `-eo pipefail`, so a failing verifier or
+    # browser test piped into `tee` still fails its step (and triggers evidence upload).
+    shell: bash
+
+concurrency:
+  group: pdf-viewer-pages
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://tortrixx.github.io/pdf-viewer/
+  ARCHIVE_RELEASE: builds
+
+jobs:
+  build-and-test:
+    # Only main of the production repository may reach the deployment environment. No PR trigger
+    # exists, so untrusted pull requests never receive write credentials or deployment secrets.
+    if: github.repository == 'tortrixx/pdf-viewer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      build_id: ${{ steps.candidate.outputs.build_id }}
+      artifact_digest: ${{ steps.candidate.outputs.artifact_digest }}
+      upstream_build: ${{ steps.candidate.outputs.upstream_build }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.8"
+          enable-cache: false
+
+      - name: Create Python 3.13 virtual environment
+        run: |
+          export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          uv venv .venv --python 3.13
+
+      - name: Run offline pipeline tests (update decisions, sync guards, rollback)
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Decide rollback / sync / skip
+        id: plan
+        env:
+          ROLLBACK_TO: ${{ inputs.rollback_to }}
+          FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/stage"
+          mkdir -p "$STAGE"
+          if [ -n "$ROLLBACK_TO" ]; then
+            if [[ ! "$ROLLBACK_TO" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]]; then
+              echo "rollback_to is not a valid build ID" >&2
+              exit 1
+            fi
+            echo "mode=rollback" >> "$GITHUB_OUTPUT"
+            echo "reason=rollback requested for $ROLLBACK_TO" >> "$GITHUB_OUTPUT"
+            # Resolve the newest archived asset for this build ID now; the restore step downloads
+            # exactly that asset, so ambiguous duplicates can never mix.
+            if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "rollback archive release '$ARCHIVE_RELEASE' does not exist" >&2
+              exit 1
+            fi
+            asset=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets | sort_by(.createdAt) | reverse | map(select(.name | startswith(\"pdf-viewer-${ROLLBACK_TO}-\") and endswith(\".tar.gz\"))) | .[0].name // empty")
+            if [ -z "$asset" ]; then
+              echo "no archived build found for rollback_to=$ROLLBACK_TO" >&2
+              exit 1
+            fi
+            echo "rollback_asset=$asset" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          args=(--site-url "$SITE_URL" --plan-out "$STAGE/plan.json" --github-output "$GITHUB_OUTPUT")
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          .venv/bin/python scripts/sync.py check "${args[@]}"
+          changed=$(grep '^changed=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
+          if [ "$changed" = "true" ]; then
+            echo "mode=sync" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Playwright Chromium (only when building/testing)
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
+          .venv/bin/python -m playwright install --with-deps chromium
+
+      - name: Sync verified upstream raw tree
+        if: steps.plan.outputs.mode == 'sync'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          STAGE="$RUNNER_TEMP/stage"
+          .venv/bin/python scripts/sync.py sync --out "$STAGE/upstream" --meta "$STAGE/upstream.json" | tee "$STAGE/sync-result.json"
+
+      - name: Restore verified rollback archive
+        if: steps.plan.outputs.mode == 'rollback'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.rollback_to }}
+          ASSET: ${{ steps.plan.outputs.rollback_asset }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/stage"
+          mkdir -p "$STAGE/release"
+          gh release download "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir "$STAGE/release"
+          .venv/bin/python scripts/archive.py restore --release-dir "$STAGE/release" --build-id "$BUILD_ID" --out "$STAGE/site"
+
+      - name: Apply minimal adapter and re-stamp integrity
+        if: steps.plan.outputs.mode == 'sync'
+        run: |
+          STAGE="$RUNNER_TEMP/stage"
+          .venv/bin/python scripts/patch.py --site "$STAGE/upstream" --upstream-meta "$STAGE/upstream.json" --out "$STAGE/site" --repo-root . | tee "$STAGE/patch-result.json"
+
+      - name: Static integrity verification
+        if: steps.plan.outputs.mode != 'skip'
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+        run: |
+          STAGE="$RUNNER_TEMP/stage"
+          args=(--site "$STAGE/site")
+          if [ "$MODE" = "sync" ]; then
+            args+=(--repo-root .)
+          fi
+          .venv/bin/python scripts/verify.py "${args[@]}" | tee "$STAGE/static-verify.json"
+
+      - name: Real-browser smoke tests (desktop + mobile + SW + security)
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          STAGE="$RUNNER_TEMP/stage"
+          .venv/bin/python scripts/browser_check.py --site "$STAGE/site" --artifacts "$STAGE/browser-artifacts" | tee "$STAGE/browser-check.log"
+
+      - name: Upload browser evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pdf-viewer-browser-evidence
+          path: ${{ runner.temp }}/stage/browser-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Record verified candidate outputs
+        id: candidate
+        if: steps.plan.outputs.mode != 'skip'
+        env:
+          STAGE: ${{ runner.temp }}/stage
+          MODE: ${{ steps.plan.outputs.mode }}
+          REASON: ${{ steps.plan.outputs.reason }}
+        run: |
+          .venv/bin/python - "$GITHUB_OUTPUT" <<'PY'
+          import json, os, pathlib, sys
+          stage = pathlib.Path(os.environ["STAGE"])
+          version = json.loads((stage / "site" / "version.json").read_text(encoding="utf-8"))
+          static = json.loads((stage / "static-verify.json").read_text(encoding="utf-8"))
+          browser = json.loads((stage / "browser-artifacts" / "report.json").read_text(encoding="utf-8"))
+          assert browser.get("ok") is True, "browser report is not successful"
+          assert static.get("ok") is True, "static report is not successful"
+          output = {
+              "build_id": version["build_id"],
+              "artifact_digest": version["integrity"]["artifact_digest"],
+              "upstream_build": version["upstream"]["build_id"],
+          }
+          with open(sys.argv[1], "a", encoding="utf-8") as fh:
+              for key, value in output.items():
+                  fh.write(f"{key}={value}\n")
+          lines = [
+              "## PDF Viewer build verified",
+              "",
+              f"- Mode: `{os.environ['MODE']}`",
+              f"- Candidate build ID: `{version['build_id']}`",
+              f"- Artifact digest: `{version['integrity']['artifact_digest']}`",
+              f"- Upstream web build: `{version['upstream']['build_id']}`",
+              f"- Adapter: `{version['adapter']['version']}` (`{version['adapter']['fingerprint'][:12]}…`)",
+              f"- Size: {static['mib']} MiB in {static['files']} files ({static['precache_entries']} precache entries + {static['extras']} OCR runtime files)",
+              f"- Static verification: passed",
+              f"- Browser verification: passed ({browser['duration_seconds']}s, {browser['checks'][-1]['name'] if browser.get('checks') else ''})",
+              f"- Reason: {os.environ.get('REASON', '')}",
+              "",
+              "The candidate is only a deployment record once the deploy job below succeeds and the live verification passes. `version.json` travels inside the deployed artifact; there is no separate mutable state file.",
+              "",
+          ]
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Announce skipped run
+        if: steps.plan.outputs.mode == 'skip'
+        env:
+          REASON: ${{ steps.plan.outputs.reason }}
+        run: |
+          echo "No rebuild or deployment: $REASON"
+          {
+            echo "## No deployment needed"
+            echo ""
+            echo "$REASON"
+            echo ""
+            echo "The live site's version.json and its index.html/sw.js were verified against the current upstream web build and the local adapter, and the exact deployed artifact has its verified rollback archive (the marker written only after a successful deploy + full live check). No files were downloaded apart from the small version/OCR-runtime snapshots."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified candidate site artifact
+        if: steps.plan.outputs.mode != 'skip'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pdf-viewer-site
+          path: ${{ runner.temp }}/stage/site
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    if: github.repository == 'tortrixx/pdf-viewer' && github.ref == 'refs/heads/main' && needs.build-and-test.outputs.mode != 'skip'
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out verification scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download verified candidate site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pdf-viewer-site
+          path: site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+          include-hidden-files: true
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Verify the live deployment byte-for-byte
+        env:
+          EXPECTED_BUILD: ${{ needs.build-and-test.outputs.build_id }}
+        run: |
+          python3 scripts/verify.py live --site-url "$SITE_URL" --expected-build "$EXPECTED_BUILD" --wait-seconds 300 --interval 10 | tee "$RUNNER_TEMP/live-verify.json"
+          {
+            echo ""
+            echo "## Live deployment verified"
+            echo ""
+            echo "- Site: $SITE_URL"
+            echo "- Build: \`$EXPECTED_BUILD\`"
+            echo "- Every SW precached file and OCR runtime file was fetched from GitHub Pages and matched its live \`version.json\` hash."
+            echo "- The live record only becomes authoritative after this verification; if it had failed, the job would fail and no archive would be recorded."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  archive:
+    # Archive only after a successful sync build *and* a verified live deployment. Rollback runs
+    # restore an existing archive, so they do not reorder or duplicate it.
+    if: github.repository == 'tortrixx/pdf-viewer' && github.ref == 'refs/heads/main' && needs.build-and-test.outputs.mode == 'sync'
+    needs: [build-and-test, deploy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Check out archive scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download verified candidate site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pdf-viewer-site
+          path: ${{ runner.temp }}/site
+
+      - name: Pack, upload and prune rollback archives (keep newest 3 builds)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ needs.build-and-test.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          SITE="$RUNNER_TEMP/site"
+          RELEASE_DIR="$RUNNER_TEMP/release"
+          mkdir -p "$RELEASE_DIR"
+          python3 scripts/archive.py pack --site "$SITE" --out "$RELEASE_DIR" | tee "$RUNNER_TEMP/archive-pack.json"
+          ARCHIVE=$(find "$RELEASE_DIR" -maxdepth 1 -type f -name 'pdf-viewer-*.tar.gz' -print -quit)
+          test -n "$ARCHIVE"
+          ARCHIVE_NAME=$(basename "$ARCHIVE")
+          if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Verified PDF Viewer build archives" \
+              --notes "Rollback archives for $SITE_URL. Assets are complete verified site trees packed by scripts/archive.py. The newest 3 builds are kept. Restore with the workflow_dispatch rollback_to input." >/dev/null
+          fi
+          gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
+          # Bound retention to newest 3 archive assets. Also remove older archives of the same build
+          # ID (possible when only the non-precached OCR runtime changed): one archive per build.
+          view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets | sort_by(.createdAt) | reverse | .[] | [.createdAt, .name] | @tsv') || {
+            echo "could not list archive assets for retention pruning" >&2
+            exit 1
+          }
+          kept=0
+          while IFS=$'\t' read -r _created name; do
+            [ -n "$name" ] || continue
+            case "$name" in
+              pdf-viewer-*.tar.gz) ;;
+              *) continue ;;
+            esac
+            if [ "$name" = "$ARCHIVE_NAME" ]; then
+              kept=$((kept + 1))
+              continue
+            fi
+            if [ "${name#"pdf-viewer-${BUILD_ID}-"}" != "$name" ]; then
+              gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
+              continue
+            fi
+            if [ "$kept" -lt 3 ]; then
+              kept=$((kept + 1))
+            else
+              gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done <<< "$view"
+          echo "Rollback archive recorded: $ARCHIVE_NAME (retention: newest 3 builds)"
+          {
+            echo ""
+            echo "## Rollback archive recorded"
+            echo ""
+            echo "- Asset: \`$ARCHIVE_NAME\` in release \`$ARCHIVE_RELEASE\`"
+            echo "- Retention: newest 3 builds; one archive per build ID."
+            echo "- Restore: run this workflow with \`rollback_to\` set to the build ID; the candidate is re-tested and verified live before it replaces the site."
+          } >> "$GITHUB_STEP_SUMMARY"
