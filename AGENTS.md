@@ -310,5 +310,14 @@ Anchors and intended edits:
   `?view=mobile&file=/slides/template.pdf`. The `builds` release asset was downloaded, restored
   and statically verified. A subsequent `sync.py check` returned `changed=false` because the
   exact archive marker exists.
+- The no-change and rollback paths were then exercised on real Actions (both on commit
+  `f50cc06`): run `51959924584` returned `changed=false`, skipped Playwright/sync/static/browser,
+  and left deploy+archive skipped; run `51960038470` with `rollback_to=1.6.0+e1c154c73240`
+  restored the archived asset, re-ran the browser suite, redeployed the same verified artifact,
+  passed full live verification, and left the `builds` release untouched (newest 3 retention).
+- The deployed build commit `ad74ff0` is followed by reporting/docs-only commits (`f50cc06` and
+  later); they change `verify.py` live reporting, a test assertion and documentation, not the
+  adapter fingerprint or deployed artifact. `verify.py --site .work/site --repo-root .` still
+  passes.
 - These numbers are historical evidence, not constants; future syncs derive their own
   `version.json` and logs.
