@@ -32,7 +32,7 @@ overview; this file records the rules that keep the mirror small, reproducible a
 | `scripts/sync.py` | `check` (update decision + deployed record) and `sync` (safe, two-phase download into a raw tree + `upstream.json`). |
 | `scripts/patch.py` | Exact-anchor adaptation of the raw tree and upstream-compatible re-stamping. |
 | `patches/remote-pdf.js` | The only new runtime module: URL validation, fetch, PDF checks, error UI, bridge call. |
-| `scripts/verify.py` | `static` verification of a built tree; `live` byte verification of every SW precached file, `sw.js` and OCR runtime on GitHub Pages. |
+| `scripts/verify.py` | `static` verification of a built tree; `live` verification of every SW precached file, `sw.js`, OCR runtime and `.nojekyll` on GitHub Pages, with a full-tree digest bound to the candidate. |
 | `scripts/archive.py` | Deterministic rollback `pack` and safe `restore` (filename digest + internal digest + static verify). |
 | `scripts/browser_check.py` | Self-contained local server + Chromium desktop/mobile/SW/security/render tests (generated PDFs, pixel proof). |
 | `tests/` | Offline `unittest` fixtures and tests for update decisions, sync, patch, verify, archive and workflow guardrails. |
@@ -116,7 +116,9 @@ must be mirrored/hashed, but never use it as the source of truth for hashes. Alw
   artifact (`build_id` + `artifact_digest`) has its rollback archive in the `builds` release does
   it return `changed=false`. The archive is written only after deploy + live verification, so a
   missing marker means a previous post-deploy check/archive failed; the next run rebuilds and
-  redeploys to heal it. Force, missing/deployed-mismatch, or any difference rebuilds.
+  redeploys to heal it. Force, missing/deployed-mismatch, or any difference rebuilds. This check is
+  deliberately cheap: it reads the live record/index/SW and release asset list, not every live
+  file (see "Skip semantics and accepted limits" below).
 
 ## Adaptation rules (`scripts/patch.py`, `patches/remote-pdf.js`)
 
@@ -156,11 +158,15 @@ Anchors and intended edits:
   empty `file=` is an explicit invalid-link error.
 - Raw query parsing validates percent escapes and duplicates before decoding; accepts `+`/`%20`
   as space, valid UTF-8/Unicode, and filenames containing literal `%` when properly encoded as
-  `%25`.
+  `%25`. The decoded target value is parsed as a URL, so a literal sequence that looks like a
+  valid escape must itself be encoded in that value (`report%2520.pdf` for the literal
+  `report%20.pdf`; the query layer then encodes `%` as `%25`).
 - Resolves relative values against the site root (`location.origin + "/"`). Target must be HTTP(S)
   same-origin, no credentials, no search/hash, no dot segments (literal or `%2e`), no encoded
-  `/`/`\`, filename non-empty/≤255 chars. A `.pdf` suffix is not required: content type and
-  `%PDF-` magic decide; non-PDF responses are rejected with a clear error.
+  `/`/`\` in the decoded target value (a raw query `%2F` is normal query encoding of a path
+  separator; only a still-encoded `%252F` is rejected), filename non-empty/≤255 chars. A `.pdf`
+  suffix is not required: content type and `%PDF-` magic decide; non-PDF responses are rejected
+  with a clear error.
 - Fetch: GET, `credentials: "omit"`, `cache: "no-store"`, `redirect: "error"`,
   `referrerPolicy: "no-referrer"`, `signal` with 60 s timeout. Status must be exactly 200;
   redirects are rejected; response URL origin is checked again; content type must be
@@ -199,37 +205,89 @@ Anchors and intended edits:
 - **Single success record:** `version.json` inside the deployed artifact. It contains the local
   build ID, adapter version/fingerprint, upstream build ID/release/production evidence, upstream
   hashes/sizes, local SW/index/manifest hashes, extras provenance and `artifact_digest` (over the
-  whole tree excluding `version.json`). It is generated only after patch/static checks, travels
-  with the artifact, and is treated as verified only when the deploy job's `verify.py live`
-  re-fetches every SW precached file, `sw.js` and the OCR runtime and matches it and the archive
-  job records the exact `pdf-viewer-<build_id>-<artifact_digest>.tar.gz`. The presence of that
-  exact archive is the durable verification marker used by `check` on later runs. There is no
-  separate mutable deployment state file and no auto-commit. (`.nojekyll` is not fetched by live
-  verify; it is checked by static verify and covered by the archive's tree digest.)
-- A candidate exists only in the build job. If tests fail, no site artifact is uploaded. If
-  deploy fails, the old Pages site/version.json remain. If Pages serves the old version during
-  propagation, `verify.py live --wait-seconds 300` retries. A failed live check fails the run and
-  no archive is recorded; because the new tree may already be live, the next run sees the
-  missing exact archive and rebuilds/redeploys rather than skipping. A post-deploy archive
-  failure before the asset exists likewise leaves the verified site live, fails the run, and is
-  healed by the next run (or a manual `force` run). If the asset was uploaded and only later
-  retention cleanup fails, the valid marker is already present; the run fails, and pruning is
-  retried on the next sync run.
+  whole tree excluding `version.json`; `.nojekyll` is included). It is generated only after
+  patch/static checks, travels with the artifact, and is authoritative only after the deploy job
+  proves that the live tree matches the candidate and the archive job records the exact
+  `pdf-viewer-<build_id>-<artifact_digest>.tar.gz`. That exact asset is the durable verification
+  marker used by `check` on later runs. There is no separate mutable deployment state file and no
+  auto-commit.
+- **End-to-end digest binding:** the build job outputs `build_id` and `artifact_digest` only after
+  static and browser verification. The deploy job downloads the candidate, re-runs static
+  verification and refuses to publish unless both values equal the recorded build outputs. It
+  then passes both to `verify.py live --expected-build ... --expected-artifact-digest ...`. The
+  live verifier requires the live `version.json` to declare both expected values and the exact
+  five `core.EXTRA_RESOURCES` entries/`extras_sha256`, fetches every SW precached file, `sw.js`,
+  every OCR runtime file and `.nojekyll`, verifies each hash (and wasm magic), and recomputes
+  `artifact_digest` from the bytes it actually fetched via `core.artifact_digest_from_hashes`; it
+  fails unless that equals the candidate digest. The archive job re-runs static verification
+  through `archive.py pack` and refuses to upload unless the packed name equals
+  `pdf-viewer-<build_id>-<artifact_digest>.tar.gz`. Thus a same-build OCR-only revision (same
+  build ID, different tree digest) or a modified OCR list cannot be accepted or archived as the
+  candidate.
+- **Skip semantics and accepted limits:** `sync.py check` reads the upstream snapshot twice and
+  the live `version.json`/`index.html`/`sw.js` plus the release asset list; it does not re-fetch
+  the whole live tree. A matching record plus archived marker proves that the exact artifact
+  passed full live verification and was archived once; it is not a fresh byte recheck of the CDN
+  on every skip. If a previously archived tree is later corrupted in place, or a forced redeploy
+  of an already-archived artifact fails live verification, the old marker remains and a no-change
+  check will not detect it. Recovery is a manual `force=true` run or `rollback_to` (below).
+- **No automatic rollback:** a failed Action never swaps an older archive back by itself.
+  GitHub's failed-run notification is the alert; deploy/archive failure steps write a summary
+  with the expected build/digest and manual recovery commands. Automatic rollback would need
+  another deployment loop and more state; the verified archive + manual `rollback_to` path is the
+  supported recovery.
+- **Trust boundaries:** same-origin `?file=` can read any same-origin PDF the browser could
+  already request; it is not an access-control boundary, and the Service Worker scope is not a
+  sandbox around upstream code. Upstream bytes are trusted as the application runtime after the
+  manifest/build checks; SHA-256 values are integrity checks, not signatures. The `builds`
+  release is trusted deployment state: an actor with repository `contents: write` can replace its
+  assets, and `rollback_to` selects the newest archive for that build ID. Archive digests and
+  static verification detect corruption/accidental mismatch, not an authorized malicious
+  replacement; treat write access to `main` and Releases as deployment authority.
 - **Rollback:** after a successful normal sync deploy, the archive job (needs build + deploy)
   packs the tested site into `pdf-viewer-<build_id>-<artifact_digest>.tar.gz`, uploads it to the
   `builds` release, and keeps the newest 3 builds (one archive per build ID; older same-build
   OCR revisions are removed). `workflow_dispatch` with `rollback_to` selects the newest matching
   asset, downloads it into a clean directory, and `archive.py restore` checks path safety, regular
-  files only, size limits, filename digest, `version.json`, recomputed tree digest and full
-  static verification before browser tests/deploy. It never re-downloads old upstream resources.
-  Retention means very old builds are not promised as a rollback source.
+  files only, compressed-archive, per-file, total-size and member-count limits, filename digest,
+  `version.json`, recomputed tree digest and full static verification before browser tests/deploy.
+  It never re-downloads old upstream resources.
+  **A rollback is not sticky by itself:** unless the older hash is still the current upstream
+  snapshot, the next scheduled run sees a mismatch and redeploys the newer build. Set Repository
+  Variable `AUTO_UPDATE=false` to pause scheduled updates before/after the rollback; manual
+  `workflow_dispatch` (normal/`force`/`rollback_to`) is unaffected. Unset/`true` resumes weekly
+  updates. Retention means very old builds are not promised as a rollback source.
 - Never store large archives as Actions artifacts as the only copy (they expire); the release is
   durable and bounded. Do not commit archives or wasm to git.
+
+### Failure handling and recovery
+
+| Point of failure | Live site and marker | Outcome / recovery |
+|---|---|---|
+| Plan, sync, patch, static/browser tests, candidate preflight, or artifact upload | Pages unchanged; no archive job runs; prior site/marker unchanged. | Run fails before publication. Fix and rerun (or manual rollback if the live site needs restoring). |
+| `Deploy to GitHub Pages` action fails | Publication did not complete; Pages state is unverified. No archive job runs. | Rerun; inspect `$SITE_URL/version.json`; manual `rollback_to` restores a known-good archive if needed. |
+| Pages deploy succeeds, live verification fails | New or partially propagated tree may already be live. No new marker is recorded for the candidate (unless an identical build+digest was already archived). | Run fails and archive job is skipped; **not** an automatic rollback. Inspect the failure summary; dispatch `rollback_to=<known-good build>` (set `AUTO_UPDATE=false` to pin it) or fix and retry with `force=true`. A later check rebuilds/redeploys when the live record differs from upstream or the exact marker is missing. |
+| Live verification succeeds, archive pack/upload fails | Verified candidate is live; the exact marker is missing (unless the same build+digest name already existed). | Archive job fails and writes a recovery summary. Next scheduled/manual check rebuilds/redeploys because the exact marker is missing; `force=true` retries immediately. |
+| Archive uploaded (marker exists), retention cleanup fails | Verified site is live; marker present; extra old assets may remain. | Run fails. A no-change run skips and does **not** retry pruning; retry with `workflow_dispatch force=true` or at the next actual sync. |
+
+- Failure summaries never claim automatic rollback; they list the expected candidate
+  build/digest and explain how to inspect the site, use `rollback_to`, pin with
+  `AUTO_UPDATE=false`, or retry with `force=true`.
 
 ## Workflow rules (`.github/workflows/deploy.yml`)
 
 - Triggers: Monday `0 1 * * 1` (09:00 Beijing) and `workflow_dispatch` (`force`, `rollback_to`).
   No `push`/`pull_request` trigger; no auto-commit; no loop.
+- **Pause automatic updates:** the plan step checks Repository Variable `vars.AUTO_UPDATE` only for
+  `schedule` runs; when it equals `false` (case-insensitive), it outputs `mode=skip` and
+  `skip_kind=auto-update-paused` before any upstream or deployed-site read. Unset/`true` enables
+  weekly updates. The `rollback_to` branch is evaluated first, and `workflow_dispatch` is never
+  paused, so manual update and rollback remain available. The paused skip summary is distinct from
+  the unchanged-site summary and must not claim the live archive was verified.
+- **Concurrency:** the top-level `pdf-viewer-pages` group with `cancel-in-progress: false`
+  serializes all runs of this workflow, so manual and scheduled runs (including rollback restore
+  and archive pruning) never overlap. A running run is not cancelled; a newer pending run may
+  replace an older pending one.
 - Top-level `permissions: {}`. Jobs only run for `tortrixx/pdf-viewer` on `main`. Build/test has
   `contents: read` only. Deploy gets `pages: write`, `id-token: write`, `actions: read`,
   `contents: read`. Archive gets `contents: write`, `actions: read`; it runs only after build +
@@ -248,11 +306,22 @@ Anchors and intended edits:
   install (not on skip) → sync or restore → patch → static verify → browser tests → record
   candidate outputs → upload `pdf-viewer-site` artifact. Browser failure uploads evidence and
   stops; deploy cannot see an untested artifact.
-- Deploy order: checkout helper scripts → download artifact → configure-pages →
-  upload-pages-artifact → deploy-pages → full live verification. Archive job runs only for
-  `mode == sync`; rollback runs don't disturb retention.
+- Deploy order: checkout helper scripts → download artifact → re-run static verify and require
+  candidate build/digest to match build outputs → configure-pages → upload-pages-artifact →
+  deploy-pages → full live verification of build ID + full artifact digest (with `.nojekyll` and
+  recomputed tree digest) → summary. On live-verification failure a step summary says the site
+  may already be new, that no automatic rollback happens, and how to use `rollback_to`; a failure
+  before live verification gets a separate incomplete-deployment summary. Archive job runs only
+  for `mode == sync`; rollback runs don't disturb retention.
+- Archive job order: pack with static verification → require packed filename to equal the
+  candidate build/digest → upload/replace the exact release asset → list and prune to the newest 3
+  builds. Failure after upload leaves the valid marker; a no-change run will skip, so pruning is
+  only retried by a later sync-mode run (`force=true`). A failure summary states these cases and
+  the manual recovery path.
 - A skip run exits successfully with a job summary; no full sync, Playwright install or deploy
-  occurs (only small upstream/deployed snapshot reads and the GitHub release archive check).
+  occurs. A paused scheduled skip performs no upstream or deployed-site reads; an unchanged skip
+  reads the upstream snapshot twice (index, sw.js and the five OCR runtime files), the live
+  version/index/sw record and the release archive list.
 - Bump `ADAPTER_VERSION` when appropriate; the fingerprint covers `patches/remote-pdf.js`,
   `scripts/patch.py`, `scripts/core.py`, so edits there trigger a rebuild automatically.
 
@@ -268,8 +337,11 @@ Anchors and intended edits:
 - Offline tests cover: unchanged skip, adapter-only rebuild, upstream change, OCR-only change,
   broken deployed record, hash mismatch, mid-sync switch retry and persistent switch failure,
   release mapping (not fabricated), anchor failure (pwa/drive), tampered raw tree, patch
-  restamp + only-intended-files, static tamper detection, archive roundtrip/tamper/path
-  traversal, workflow guardrails.
+  restamp + only-intended-files, duplicate-extra rejection, static tamper detection, archive
+  roundtrip/tamper/path traversal/compressed-size and member-count caps, live verification
+  candidate-digest binding (same build ID with changed OCR runtime), recomputed tree digest with
+  `.nojekyll`, OCR-list validation, and workflow guardrails (digest binding, AUTO_UPDATE, failure
+  summaries). The current suite has 42 tests.
 - Browser tests cover: native home + notice, local file open via Mod+O, SW install/cache count,
   stale same-scope cleanup, sibling cache preservation, offline boot, relative/full URL auto-load,
   refresh/reload one-shot behavior, slow-fetch listener race, real rendered pixels and native
@@ -315,9 +387,18 @@ Anchors and intended edits:
   and left deploy+archive skipped; run `51960038470` with `rollback_to=1.6.0+e1c154c73240`
   restored the archived asset, re-ran the browser suite, redeployed the same verified artifact,
   passed full live verification, and left the `builds` release untouched (newest 3 retention).
-- The deployed build commit `ad74ff0` is followed by reporting/docs-only commits (`f50cc06` and
-  later); they change `verify.py` live reporting, a test assertion and documentation, not the
-  adapter fingerprint or deployed artifact. `verify.py --site .work/site --repo-root .` still
-  passes.
+- The deployed build commit `ad74ff0` is followed by `f50cc06` (live-reporting/test/docs fixes)
+  and `8103a80` (deployment evidence). That deployed artifact remains `1.6.0+e1c154c73240` /
+  digest `4278618c…` until a new authorized run.
+- The stabilization audit on branch `audit/stabilization-2026-12-26` changed the adapter comment,
+  core helpers, live verifier, workflow guards and docs; it did not push or deploy. A fresh local
+  candidate built from `.work/raw` is `1.6.0+7ace08038c1b`, digest
+  `55dc246eb35bcc61ef5be04fdc3af85710b30a06f3f5b46b29341e74b52c55ec`, 113 files / 50,483,293
+  bytes (105 precache, 5 OCR extras), adapter fingerprint `1f01a4a8…`; its `adapter.modified`
+  lists `sw.js`. Offline suite: 42 pass. Static verify passes; Chromium suite: 30 records pass
+  (30.3 s). The updated `verify.py live` also re-verified the **existing** production deployment
+  read-only (112 resources / 50,455,691 bytes including `.nojekyll`, digest `4278618c…`); no new
+  deployment or archive was made. The first authorized workflow after merge is expected to
+  rebuild/redeploy because the adapter fingerprint changed.
 - These numbers are historical evidence, not constants; future syncs derive their own
   `version.json` and logs.

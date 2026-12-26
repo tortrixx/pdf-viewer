@@ -52,8 +52,8 @@ TYPES = {
 }
 
 # OCR is built by the same web.sh but deliberately left out of the upstream precache list. These
-# files are mirrored beside the app so the on-demand module resolves; the models themselves stay
-# on Anomaly's release service and are NOT in this mirror (see README).
+# files are mirrored beside the app so the on-demand module resolves; the models themselves are
+# NOT mirrored, and the adapted runtime looks for them beside ocr/ instead of Anomaly's service.
 EXTRA_RESOURCES = (
     "ocr/ocr.js",
     "ocr/ocr_bg.wasm",
@@ -328,14 +328,12 @@ def extras_digest(extras: list[dict]) -> str:
 
 def is_served_asset(path: str) -> bool:
     """Darkline scripts/web.sh's `served` predicate plus our local metadata files."""
-    if path in RESERVED_MANIFEST_PATHS or path == ".nojekyll" or path == "index.html":
+    if path in RESERVED_MANIFEST_PATHS or path == ".nojekyll":
         return False
     parts = path.split("/")
     if any(part.startswith(".") for part in parts):
         return False
     if parts[0] in EXCLUDED_FIRST_PARTS or path.endswith(EXCLUDED_SUFFIXES):
-        return False
-    if path == "reload.js":
         return False
     return True
 
@@ -375,15 +373,35 @@ def all_site_files(site_dir: Path) -> list[str]:
     return sorted(out)
 
 
+def artifact_digest_from_hashes(hashes: dict[str, str]) -> str:
+    """Digest a complete artifact from its relative-path -> SHA-256 map.
+
+    `version.json` carries the digest and is therefore excluded from its own input. Both static
+    verification (from disk) and live verification (from fetched bytes) use this one rule.
+    """
+    if not isinstance(hashes, dict) or not hashes:
+        raise IntegrityError("artifact digest needs a non-empty path/hash map")
+    for rel, digest in hashes.items():
+        if not isinstance(rel, str) or not rel or not isinstance(digest, str) or not SHA256_RE.match(digest):
+            raise IntegrityError("invalid path/hash pair for artifact digest")
+    h = hashlib.sha256()
+    for rel in sorted(hashes):
+        digest = hashes[rel]
+        if rel == "version.json":
+            raise IntegrityError("version.json must not be part of artifact_digest")
+        h.update(rel.encode("utf-8") + b"\0" + digest.encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
 def artifact_digest(site_dir: Path, *, exclude: frozenset[str] = frozenset({"version.json"})) -> str:
     """Digest of the whole deployed tree, excluding the record that carries it (version.json)."""
     site_dir = Path(site_dir)
-    h = hashlib.sha256()
-    for rel in all_site_files(site_dir):
-        if rel in exclude:
-            continue
-        h.update(rel.encode("utf-8") + b"\0" + sha256_file(site_dir / rel).encode("ascii") + b"\n")
-    return h.hexdigest()
+    hashes = {
+        rel: sha256_file(site_dir / rel)
+        for rel in all_site_files(site_dir)
+        if rel not in exclude
+    }
+    return artifact_digest_from_hashes(hashes)
 
 
 def adapter_fingerprint(repo_root: Path) -> str:

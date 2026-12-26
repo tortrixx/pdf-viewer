@@ -15,10 +15,7 @@ Requires the dev dependency `playwright` (plus `playwright install chromium`). U
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import re
 import shutil
 import struct
 import sys
@@ -88,7 +85,7 @@ class PdfCase:
     pages: int = 2
 
 
-def build_pdfs() -> tuple[dict[str, PdfCase], dict[str, bytes]]:
+def build_pdfs() -> dict[str, PdfCase]:
     cases = [
         ("test.pdf", (0.08, 0.35, 0.28), "PDF-VIEWER-SMOKE-7F3A21"),
         ("中文 报告.pdf", (0.62, 0.27, 0.10), "PDF-VIEWER-UNICODE-91BC"),
@@ -102,7 +99,7 @@ def build_pdfs() -> tuple[dict[str, PdfCase], dict[str, bytes]]:
     pdfs: dict[str, PdfCase] = {}
     for name, rgb, marker in cases:
         pdfs[name] = PdfCase(name, make_pdf([(rgb, marker), (rgb, marker)]), rgb255(*rgb))
-    return pdfs, {}
+    return pdfs
 
 
 # ---------------------------------------------------------------------------------------------
@@ -396,7 +393,7 @@ class Runner:
             artifacts.mkdir(parents=True, exist_ok=True)
             self.artifacts = artifacts.resolve()
         self.tmp = Path(tempfile.mkdtemp(prefix="pdf-viewer-browser-"))
-        self.pdfs, _ = build_pdfs()
+        self.pdfs = build_pdfs()
         # Local test PDFs on disk for the native file-chooser test.
         self.tmp_pdfs = self.tmp / "pdfs"
         self.tmp_pdfs.mkdir()

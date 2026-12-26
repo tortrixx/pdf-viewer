@@ -4,10 +4,11 @@
 // the queue is the same one used by the PWA's launchQueue and it is drained by the WASM app.
 //
 // The adapter deliberately uses no persistent storage, no server/proxy and no third-party code.
-// Only direct, same-origin .pdf responses are accepted. Redirects are refused with
-// redirect: "error" so a redirect can never make the browser issue an off-origin request; the
-// final response origin is checked again as defence in depth. The PDF is never put in Cache
-// Storage (cache: "no-store"), and fetch omits cookies and referrer.
+// Only direct, same-origin PDF responses are accepted (HTTP 200, an allowed content type and a
+// %PDF- marker; a .pdf suffix is not required). Redirects are refused with redirect: "error" so
+// a redirect can never make the browser issue an off-origin request; the final response origin
+// is checked again as defence in depth. The PDF is never put in Cache Storage (cache: "no-store"),
+// and fetch omits cookies and referrer.
 
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 60_000;
@@ -190,9 +191,6 @@ async function readLimited(body, controller) {
         }
       }
     }
-  } catch (error) {
-    if (error instanceof PdfLoadError) throw error;
-    throw error;
   } finally {
     reader.releaseLock?.();
   }

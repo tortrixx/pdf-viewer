@@ -12,8 +12,6 @@ from __future__ import annotations
 import gzip
 import io
 import json
-import shutil
-import sys
 import tarfile
 import tempfile
 import threading
@@ -347,7 +345,7 @@ class PatchTests(FixtureCase):
         self.assertEqual((site / meta["wasm_path"]).read_bytes()[:4], b"\x00asm")
         self.assertEqual((site / "app.data").read_bytes(), tree["app.data"])
         self.assertEqual((site / "app.js").read_bytes(), tree["app.js"])
-        self.assertEqual((site / "app.data").read_bytes(), tree["app.data"])
+        self.assertIn("sw.js", version["adapter"]["modified"])
         pwa = (site / "pwa.js").read_text()
         self.assertIn("launch(name, bytes) {", pwa)
         self.assertIn("launchQueue", pwa)
@@ -393,6 +391,17 @@ class PatchTests(FixtureCase):
         with self.assertRaises(patch.PatchError) as caught:
             patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
         self.assertIn("google-client-id", str(caught.exception))
+
+    def test_duplicate_extra_resource_is_refused(self) -> None:
+        tree, meta = support.make_upstream()
+        raw = self.td / "raw"
+        support.write_tree(tree, raw)
+        meta["extras"].append(dict(meta["extras"][0]))
+        meta["extras_sha256"] = core.extras_digest(meta["extras"])
+        with self.assertRaises(patch.PatchError) as caught:
+            patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
+        self.assertIn("duplicate extra resource", str(caught.exception))
+        self.assertFalse((self.td / "out").exists())
 
     def test_static_verify_detects_post_build_tampering(self) -> None:
         _, _, _, site, _, _ = self.build_site()
@@ -466,6 +475,27 @@ class ArchiveTests(FixtureCase):
         self.assertFalse((self.td / "restored").exists())
         self.assertIn("pdf-viewer-", packed["filename"])
 
+    def test_archive_compressed_size_and_member_count_limits(self) -> None:
+        _, _, version, site, _, _ = self.build_site()
+        out = self.td / "release"
+        archive.pack(site, out)
+        with mock.patch.object(archive, "MAX_ARCHIVE_BYTES", 16):
+            with self.assertRaises(core.IntegrityError) as caught:
+                archive.restore(out, version["build_id"], self.td / "too-big-restored")
+            self.assertIn("compressed archive is too large", str(caught.exception))
+            self.assertFalse((self.td / "too-big-restored").exists())
+
+        members = {rel: (site / rel).read_bytes() for rel in core.all_site_files(site)}
+        digest = version["integrity"]["artifact_digest"]
+        bad = self.td / f"release-many/pdf-viewer-{version['build_id']}-{digest}.tar.gz"
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(_tar_gz(bad.name, members))
+        with mock.patch.object(archive, "MAX_ARCHIVE_MEMBERS", 2):
+            with self.assertRaises(core.IntegrityError) as caught:
+                archive.restore(bad.parent, version["build_id"], self.td / "many-restored")
+            self.assertIn("too many entries", str(caught.exception))
+            self.assertFalse((self.td / "many-restored").exists())
+
 
 class QuietHttpServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -488,25 +518,103 @@ class LocalHttpWebsiteTests(FixtureCase):
 
     def test_fetch_deployed_and_live_verify_roundtrip(self) -> None:
         _, _, version, site, _, _ = self.build_site()
+        digest = version["integrity"]["artifact_digest"]
         base = self.serve(site)
         deployed = sync.fetch_deployed(base)
         self.assertTrue(deployed["ok"], deployed["reason"])
         self.assertEqual(deployed["build_id"], version["build_id"])
         self.assertEqual(deployed["adapter"]["fingerprint"], version["adapter"]["fingerprint"])
-        live = verify.verify_live_once(base, version["build_id"])
+        live = verify.verify_live_once(base, version["build_id"], digest)
         self.assertTrue(live["ok"])
         self.assertEqual(live["build_id"], version["build_id"])
         self.assertEqual(live["upstream_build_id"], version["upstream"]["build_id"])
+        self.assertEqual(live["artifact_digest"], digest)
         self.assertEqual(
             live["files_verified"],
-            len(core.parse_sw((site / "sw.js").read_text())["entries"]) + len(core.EXTRA_RESOURCES) + 1,
+            len(core.parse_sw((site / "sw.js").read_text())["entries"]) + len(core.EXTRA_RESOURCES) + 2,
         )
         # A post-build corrupted precached file is caught by full live verification. (The cheap
         # fetch_deployed record check cannot see it, which is why the archive marker gates skips.)
         (site / "app.js").write_text("tampered after build\n")
         with self.assertRaises(core.IntegrityError):
-            verify.verify_live_once(base, version["build_id"])
+            verify.verify_live_once(base, version["build_id"], digest)
         self.assertTrue(sync.fetch_deployed(base)["ok"])
+
+    def test_live_verify_rejects_same_build_with_changed_ocr_runtime(self) -> None:
+        _, _, version, site, _, _ = self.build_site()
+        build_id = version["build_id"]
+        old_digest = version["integrity"]["artifact_digest"]
+        base = self.serve(site)
+
+        # Changing only the non-precached OCR runtime leaves the SW/build ID unchanged, so the
+        # candidate digest is the only identity that distinguishes the old and new live trees.
+        bridge = site / "ocr/ocr-bridge.js"
+        bridge.write_bytes(b"// changed non-precached OCR runtime\n")
+        with self.assertRaises(core.IntegrityError) as caught:
+            verify.verify_live_once(base, build_id, old_digest)
+        self.assertIn("OCR runtime hash mismatch", str(caught.exception))
+
+        # Re-stamp the mutated tree properly (the same thing a new candidate build would do).
+        new_sha = core.sha256_bytes(bridge.read_bytes())
+        for extra in version["integrity"]["extras"]:
+            if extra["path"] == "ocr/ocr-bridge.js":
+                extra["sha256"] = extra["upstream_sha256"] = new_sha
+        version["integrity"]["extras_sha256"] = core.extras_digest(version["integrity"]["extras"])
+        for extra in version["upstream"]["extras"]:
+            if extra["path"] == "ocr/ocr-bridge.js":
+                extra["sha256"] = new_sha
+        version["upstream"]["extras_sha256"] = core.extras_digest(version["upstream"]["extras"])
+        version["integrity"]["artifact_digest"] = core.artifact_digest(site)
+        new_digest = version["integrity"]["artifact_digest"]
+        self.assertEqual(version["build_id"], build_id)
+        self.assertNotEqual(new_digest, old_digest)
+        (site / "version.json").write_text(
+            json.dumps(version, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        self.assertTrue(verify.verify_static(site, ROOT)["ok"])
+
+        # The old candidate's digest must not accept the new same-build live tree; the new
+        # candidate digest must.
+        with self.assertRaises(core.IntegrityError) as caught:
+            verify.verify_live_once(base, build_id, old_digest)
+        self.assertIn("expected candidate digest", str(caught.exception))
+        self.assertEqual(verify.verify_live_once(base, build_id, new_digest)["artifact_digest"], new_digest)
+
+    def test_live_verify_recomputes_tree_digest_and_requires_full_ocr_runtime(self) -> None:
+        _, _, version, site, _, _ = self.build_site()
+        build_id = version["build_id"]
+        digest = version["integrity"]["artifact_digest"]
+        base = self.serve(site)
+
+        # A self-consistent-looking version.json must not be able to bless a made-up digest: the
+        # verifier recomputes the tree digest from the bytes it actually fetched.
+        bad = json.loads(json.dumps(version))
+        bad["integrity"]["artifact_digest"] = "f" * 64
+        (site / "version.json").write_text(json.dumps(bad, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(core.IntegrityError) as caught:
+            verify.verify_live_once(base, build_id, "f" * 64)
+        self.assertIn("live fetched tree digest", str(caught.exception))
+        (site / "version.json").write_text(json.dumps(version, indent=2) + "\n", encoding="utf-8")
+
+        # `.nojekyll` is part of the static artifact digest and is included in live verification.
+        (site / ".nojekyll").write_bytes(b"not-empty\n")
+        with self.assertRaises(core.IntegrityError) as caught:
+            verify.verify_live_once(base, build_id, digest)
+        self.assertIn("live fetched tree digest", str(caught.exception))
+        (site / ".nojekyll").write_bytes(b"")
+
+        # A live record that silently drops the on-demand OCR files (and self-consistently
+        # hashes the reduced tree) must not pass as the complete artifact.
+        for rel in core.EXTRA_RESOURCES:
+            (site / rel).unlink()
+        missing = json.loads(json.dumps(version))
+        missing["integrity"]["extras"] = []
+        missing["integrity"]["extras_sha256"] = core.extras_digest([])
+        missing["integrity"]["artifact_digest"] = core.artifact_digest(site)
+        (site / "version.json").write_text(json.dumps(missing, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(core.IntegrityError) as caught:
+            verify.verify_live_once(base, build_id, missing["integrity"]["artifact_digest"])
+        self.assertIn("expected OCR runtime files", str(caught.exception))
 
 
 class WorkflowGuardrailTests(unittest.TestCase):
@@ -595,6 +703,44 @@ class WorkflowGuardrailTests(unittest.TestCase):
         for marker in ("scripts/verify.py live", "scripts/browser_check.py", "scripts/verify.py"):
             line = next(line for line in self.text.splitlines() if marker in line)
             self.assertIn("| tee", line)
+
+    def test_live_verify_and_archive_are_bound_to_candidate_digest(self) -> None:
+        deploy_start = self.text.index("  deploy:")
+        archive_start = self.text.index("  archive:")
+        deploy_block = self.text[deploy_start:archive_start]
+        archive_block = self.text[archive_start:]
+        self.assertIn("EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}", deploy_block)
+        self.assertIn('--expected-build "$EXPECTED_BUILD" --expected-artifact-digest "$EXPECTED_ARTIFACT_DIGEST"', deploy_block)
+        self.assertIn("Re-verify candidate and match recorded build outputs", deploy_block)
+        self.assertLess(deploy_block.index("Re-verify candidate and match recorded build outputs"), deploy_block.index("Upload GitHub Pages artifact"))
+        self.assertIn("EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}", archive_block)
+        self.assertIn('EXPECTED_ARCHIVE="pdf-viewer-${BUILD_ID}-${EXPECTED_ARTIFACT_DIGEST}.tar.gz"', archive_block)
+        self.assertLess(archive_block.index("does not match the live-verified candidate"), archive_block.index("gh release upload"))
+
+    def test_scheduled_updates_can_be_paused_without_blocking_manual_runs(self) -> None:
+        plan_block = self.text[self.text.index("      - name: Decide rollback / sync / skip"):self.text.index("      - name: Install Playwright")]
+        self.assertIn("AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}", plan_block)
+        rollback = plan_block.index('if [ -n "$ROLLBACK_TO" ]')
+        pause = plan_block.index('if [ "$GITHUB_EVENT_NAME" = "schedule" ]')
+        check = plan_block.index("scripts/sync.py check")
+        self.assertLess(rollback, pause)
+        self.assertLess(pause, check)
+        self.assertIn('"$auto_update" = "false"', plan_block)
+        self.assertIn("skip_kind=auto-update-paused", plan_block)
+        self.assertIn("manual workflow_dispatch remains available", plan_block)
+        self.assertIn("Automatic update paused", self.text)
+        self.assertIn("Manual dispatch and rollback still work while automatic updates are paused", self.text)
+
+    def test_failure_summaries_state_no_automatic_rollback_and_give_recovery(self) -> None:
+        lower = self.text.lower()
+        self.assertGreaterEqual(lower.count("no automatic rollback"), 2)
+        for marker in (
+            "Report archive failure and manual follow-up",
+            "Explain incomplete deployment and manual recovery",
+            "Live verification failed",
+            "will **not** retry archive pruning",
+        ):
+            self.assertIn(marker, self.text)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@
   verify.py --site DIR [--repo-root DIR]
       Verify a complete built site: version record, upstream build rule, SW manifest, every hash,
       HTML references, manifest scope, SRI, OCR runtime provenance and GitHub Pages size limits.
-  verify.py live --site-url URL --expected-build ID [--wait-seconds N] [--interval S]
-      Poll the deployed Pages site until expected-build is served, then fetch every file listed
-      by its SW manifest and verify hashes against the live version.json.
+  verify.py live --site-url URL --expected-build ID --expected-artifact-digest SHA256
+                 [--wait-seconds N] [--interval S]
+      Poll the deployed Pages site until the expected build ID and full artifact digest are
+      served, then fetch the complete live tree (SW precache, sw.js, OCR runtime and .nojekyll),
+      verify every file against the live version.json and recompute the full artifact digest.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ import json
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -149,7 +150,6 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     _expect("launch(name, bytes) {" in pwa and "launched.push([name, bytes]);" in pwa, "pwa.js launch bridge is missing")
     _expect("takeLaunched: () => launched.splice(0)" in pwa, "pwa.js takeLaunched missing")
     _expect("launchQueue" in pwa and 'register("./sw.js", { scope: "./", updateViaCache: "none" })' in pwa, "pwa.js launchQueue/SW registration changed")
-    _expect("launchQueue" in pwa, "pwa.js launchQueue handler missing")
     drive = (site / "drive.js").read_text(encoding="utf-8")
     _expect("OFFICIAL_HOSTS.has(location.hostname)" in drive, "drive.js OAuth host gate missing")
     _expect("DRIVE_DISABLED" in drive and "if (!clientId()) return Promise.reject" in drive, "drive.js degradation guards missing")
@@ -286,7 +286,14 @@ def _site_origin(site_url: str) -> tuple[str, str]:
     return site_url, f"{parts.scheme}://{parts.netloc}"
 
 
-def verify_live_once(site_url: str, expected_build: str) -> dict:
+def _expected_values(expected_build: str, expected_artifact_digest: str) -> None:
+    core.check_build_id(expected_build)
+    if not isinstance(expected_artifact_digest, str) or not core.SHA256_RE.match(expected_artifact_digest):
+        raise IntegrityError(f"invalid expected artifact digest: {expected_artifact_digest!r}")
+
+
+def verify_live_once(site_url: str, expected_build: str, expected_artifact_digest: str) -> dict:
+    _expected_values(expected_build, expected_artifact_digest)
     site_url, origin = _site_origin(site_url)
     nonce = str(int(time.time() * 1000))
     version_raw = _public_get(_append_q(urljoin(site_url, "version.json"), "t", nonce), origin, 4 * 1024 * 1024)
@@ -296,6 +303,11 @@ def verify_live_once(site_url: str, expected_build: str) -> dict:
     if version.get("build_id") != expected_build:
         raise IntegrityError(f"live build is {version.get('build_id')!r}, expected {expected_build!r}")
     integrity = version.get("integrity") or {}
+    if integrity.get("artifact_digest") != expected_artifact_digest:
+        raise IntegrityError(
+            f"live artifact digest is {integrity.get('artifact_digest')!r}, "
+            f"expected candidate digest {expected_artifact_digest!r}"
+        )
     index_bytes = _public_get(_append_q(site_url, "t", nonce), origin, 4 * 1024 * 1024)
     sw_bytes = _public_get(_append_q(urljoin(site_url, "sw.js"), "t", nonce), origin, 4 * 1024 * 1024)
     if core.sha256_bytes(index_bytes) != integrity.get("index_sha256"):
@@ -312,30 +324,71 @@ def verify_live_once(site_url: str, expected_build: str) -> dict:
     if core.manifest_digest(entries) != integrity.get("manifest_sha256") or len(entries) != integrity.get("manifest_count"):
         raise IntegrityError("live sw.js manifest does not match version.json")
 
-    def fetch_entry(entry: dict) -> tuple[str, int]:
+    live_hashes = {
+        "index.html": core.sha256_bytes(index_bytes),
+        "sw.js": core.sha256_bytes(sw_bytes),
+    }
+
+    def fetch_entry(entry: dict) -> tuple[str, int, str]:
         path = entry["path"]
         if path == "./":
-            return path, len(index_bytes)
+            return path, len(index_bytes), live_hashes["index.html"]
         url = _append_q(urljoin(site_url, quote(path, safe="/")), "t", nonce)
         data = _public_get(url, origin, core.MAX_ARTIFACT_FILE_BYTES)
-        if core.sha256_bytes(data) != entry["sha256"]:
+        actual = core.sha256_bytes(data)
+        if actual != entry["sha256"]:
             raise IntegrityError(f"live file hash mismatch: {path}")
         if path.endswith(".wasm") and data[:4] != b"\x00asm":
             raise IntegrityError(f"live {path} is not WebAssembly")
-        return path, len(data)
+        return path, len(data), actual
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        sizes = dict(pool.map(fetch_entry, entries))
+        sizes: dict[str, int] = {}
+        for path, size, digest in pool.map(fetch_entry, entries):
+            sizes[path] = size
+            if path != "./":
+                live_hashes[path] = digest
     total = sum(sizes.values())
-    extras = integrity.get("extras") or []
+
+    raw_extras = integrity.get("extras")
+    if not isinstance(raw_extras, list) or len(raw_extras) != len(core.EXTRA_RESOURCES):
+        raise IntegrityError("live version.json does not list exactly the expected OCR runtime files")
+    extras: list[dict] = []
+    for extra in raw_extras:
+        if not isinstance(extra, dict):
+            raise IntegrityError("live OCR runtime record is malformed")
+        path = core.validate_site_path(extra.get("path"))
+        if extra.get("type") != core.type_for(path):
+            raise IntegrityError(f"live OCR runtime type mismatch: {path}")
+        if not isinstance(extra.get("sha256"), str) or not core.SHA256_RE.match(extra["sha256"]):
+            raise IntegrityError(f"live OCR runtime hash is malformed: {path}")
+        extras.append(extra)
+    if sorted(extra["path"] for extra in extras) != sorted(core.EXTRA_RESOURCES):
+        raise IntegrityError("live version.json OCR runtime paths do not match the expected on-demand files")
+    if core.extras_digest(extras) != integrity.get("extras_sha256"):
+        raise IntegrityError("live OCR runtime digest does not match version.json")
     for extra in extras:
-        path = core.validate_site_path(extra["path"])
+        path = extra["path"]
         data = _public_get(_append_q(urljoin(site_url, quote(path, safe="/")), "t", nonce), origin, core.MAX_ARTIFACT_FILE_BYTES)
-        if core.sha256_bytes(data) != extra["sha256"]:
+        actual = core.sha256_bytes(data)
+        if actual != extra["sha256"]:
             raise IntegrityError(f"live OCR runtime hash mismatch: {path}")
+        live_hashes[path] = actual
         total += len(data)
+
+    # `.nojekyll` is not in the SW manifest but is part of the statically verified artifact.
+    nojekyll = _public_get(_append_q(urljoin(site_url, ".nojekyll"), "t", nonce), origin, 1024)
+    live_hashes[".nojekyll"] = core.sha256_bytes(nojekyll)
+    total += len(nojekyll)
     if total > core.MAX_ARTIFACT_BYTES:
         raise IntegrityError("live verified content exceeds the GitHub Pages size limit")
+
+    live_digest = core.artifact_digest_from_hashes(live_hashes)
+    if live_digest != expected_artifact_digest:
+        raise IntegrityError(
+            f"live fetched tree digest {live_digest} does not match expected candidate digest "
+            f"{expected_artifact_digest}"
+        )
     upstream = version.get("upstream") or {}
     wasm_rel = parsed["wasm_path"]
     if sizes.get(wasm_rel) != upstream.get("wasm_bytes"):
@@ -347,20 +400,27 @@ def verify_live_once(site_url: str, expected_build: str) -> dict:
         "site_url": site_url,
         "build_id": expected_build,
         "upstream_build_id": upstream.get("build_id"),
-        "files_verified": len(entries) + len(extras) + 1,  # + sw.js
+        "files_verified": len(live_hashes),
         "bytes_verified": total + len(sw_bytes),
         "mib": round((total + len(sw_bytes)) / (1024 * 1024), 2),
-        "artifact_digest": integrity.get("artifact_digest"),
+        "artifact_digest": live_digest,
     }
 
 
-def verify_live(site_url: str, expected_build: str, *, wait_seconds: int = 180, interval: int = 10) -> dict:
-    core.check_build_id(expected_build)
+def verify_live(
+    site_url: str,
+    expected_build: str,
+    expected_artifact_digest: str,
+    *,
+    wait_seconds: int = 180,
+    interval: int = 10,
+) -> dict:
+    _expected_values(expected_build, expected_artifact_digest)
     deadline = time.monotonic() + wait_seconds
     last: Exception | None = None
     while True:
         try:
-            return verify_live_once(site_url, expected_build)
+            return verify_live_once(site_url, expected_build, expected_artifact_digest)
         except Exception as exc:
             last = exc
             remaining = deadline - time.monotonic()
@@ -381,12 +441,19 @@ def main(argv: list[str] | None = None) -> int:
     p_live = sub.add_parser("live", help="verify the live GitHub Pages deployment")
     p_live.add_argument("--site-url", default=core.DEFAULT_SITE_URL)
     p_live.add_argument("--expected-build", required=True)
+    p_live.add_argument("--expected-artifact-digest", required=True)
     p_live.add_argument("--wait-seconds", type=int, default=180)
     p_live.add_argument("--interval", type=int, default=10)
     args = parser.parse_args(argv)
     try:
         if args.command == "live":
-            result = verify_live(args.site_url, args.expected_build, wait_seconds=args.wait_seconds, interval=args.interval)
+            result = verify_live(
+                args.site_url,
+                args.expected_build,
+                args.expected_artifact_digest,
+                wait_seconds=args.wait_seconds,
+                interval=args.interval,
+            )
         elif args.command == "static":
             result = verify_static(args.site, args.repo_root)
         elif args.plain_site is not None:

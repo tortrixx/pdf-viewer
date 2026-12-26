@@ -3,6 +3,8 @@ name: Sync and deploy PDF Viewer
 # Production site: https://tortrixx.github.io/pdf-viewer/
 # Mondays 01:00 UTC = 09:00 Beijing time. Manual runs can check, force a rebuild, or restore a
 # verified rollback archive. Only production anoma.ly is ever synchronized (never dev.anoma.ly).
+# Scheduled automatic updates can be paused by setting the Repository Variable AUTO_UPDATE=false;
+# manual dispatch (check/force/rollback) is never paused.
 on:
   schedule:
     - cron: "0 1 * * 1"
@@ -28,6 +30,9 @@ defaults:
     shell: bash
 
 concurrency:
+  # Every run shares this group, so a manual rollback can never overlap a scheduled sync or
+  # archive-maintenance job. A newer pending run replaces an older pending one; running work is
+  # never cancelled.
   group: pdf-viewer-pages
   cancel-in-progress: false
 
@@ -74,6 +79,7 @@ jobs:
         env:
           ROLLBACK_TO: ${{ inputs.rollback_to }}
           FORCE: ${{ inputs.force }}
+          AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -101,6 +107,15 @@ jobs:
             echo "rollback_asset=$asset" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          auto_update="$(printf '%s' "$AUTO_UPDATE" | tr '[:upper:]' '[:lower:]')"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$auto_update" = "false" ]; then
+            {
+              echo "mode=skip"
+              echo "skip_kind=auto-update-paused"
+              echo "reason=automatic updates are paused by repository variable AUTO_UPDATE=false; manual workflow_dispatch remains available"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           args=(--site-url "$SITE_URL" --plan-out "$STAGE/plan.json" --github-output "$GITHUB_OUTPUT")
           if [ "$FORCE" = "true" ]; then
             args+=(--force)
@@ -111,6 +126,7 @@ jobs:
             echo "mode=sync" >> "$GITHUB_OUTPUT"
           else
             echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "skip_kind=unchanged" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Playwright Chromium (only when building/testing)
@@ -214,6 +230,11 @@ jobs:
               "The candidate is only a deployment record once the deploy job below succeeds and the live verification passes. `version.json` travels inside the deployed artifact; there is no separate mutable state file.",
               "",
           ]
+          if os.environ["MODE"] == "rollback":
+              lines += [
+                  "**Rollback reminder:** if this older build should remain live, set repository variable `AUTO_UPDATE=false`; otherwise the next scheduled run will normally redeploy the newer upstream. Manual dispatch and rollback still work while automatic updates are paused.",
+                  "",
+              ]
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary:
               with open(summary, "a", encoding="utf-8") as fh:
@@ -224,15 +245,26 @@ jobs:
         if: steps.plan.outputs.mode == 'skip'
         env:
           REASON: ${{ steps.plan.outputs.reason }}
+          SKIP_KIND: ${{ steps.plan.outputs.skip_kind }}
         run: |
           echo "No rebuild or deployment: $REASON"
-          {
-            echo "## No deployment needed"
-            echo ""
-            echo "$REASON"
-            echo ""
-            echo "The live site's version.json and its index.html/sw.js were verified against the current upstream web build and the local adapter, and the exact deployed artifact has its verified rollback archive (the marker written only after a successful deploy + full live check). No files were downloaded apart from the small version/OCR-runtime snapshots."
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SKIP_KIND" = "auto-update-paused" ]; then
+            {
+              echo "## Automatic update paused"
+              echo ""
+              echo "$REASON"
+              echo ""
+              echo "This scheduled run stopped before reading upstream or the deployed site. No deployment or archive was changed. A manual **Run workflow** dispatch (including \`force\` and \`rollback_to\`) is not affected by \`AUTO_UPDATE\`. Set the repository variable to \`true\` or remove it to resume weekly updates."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## No deployment needed"
+              echo ""
+              echo "$REASON"
+              echo ""
+              echo "The live site's version.json and its index.html/sw.js were verified against the current upstream web build and the local adapter, and the exact deployed artifact has its verified rollback archive (the marker written only after a successful deploy + full live check). Only the version/index/sw/OCR-runtime snapshots were read; the precached site files were not bulk-downloaded."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload verified candidate site artifact
         if: steps.plan.outputs.mode != 'skip'
@@ -269,6 +301,23 @@ jobs:
           name: pdf-viewer-site
           path: site
 
+      - name: Re-verify candidate and match recorded build outputs
+        env:
+          EXPECTED_BUILD: ${{ needs.build-and-test.outputs.build_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify.py static --site site > "$RUNNER_TEMP/candidate-static.json"
+          python3 - "$RUNNER_TEMP/candidate-static.json" "$EXPECTED_BUILD" "$EXPECTED_ARTIFACT_DIGEST" <<'PY'
+          import json, sys
+          summary = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          expected = (sys.argv[2], sys.argv[3])
+          actual = (summary.get("build_id"), summary.get("artifact_digest"))
+          if summary.get("ok") is not True or actual != expected:
+              raise SystemExit(f"candidate does not match recorded build outputs: expected {expected}, got {actual}")
+          print(f"candidate matches recorded build outputs: {actual[0]} / {actual[1]}")
+          PY
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
@@ -283,18 +332,55 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       - name: Verify the live deployment byte-for-byte
+        id: live_verify
         env:
           EXPECTED_BUILD: ${{ needs.build-and-test.outputs.build_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}
+          MODE: ${{ needs.build-and-test.outputs.mode }}
         run: |
-          python3 scripts/verify.py live --site-url "$SITE_URL" --expected-build "$EXPECTED_BUILD" --wait-seconds 300 --interval 10 | tee "$RUNNER_TEMP/live-verify.json"
+          if ! python3 scripts/verify.py live --site-url "$SITE_URL" --expected-build "$EXPECTED_BUILD" --expected-artifact-digest "$EXPECTED_ARTIFACT_DIGEST" --wait-seconds 300 --interval 10 | tee "$RUNNER_TEMP/live-verify.json"; then
+            {
+              echo ""
+              echo "## Live verification failed — manual action may be required"
+              echo ""
+              echo "The **Deploy to GitHub Pages** step succeeded, so GitHub Pages may already be serving the new build or a partially propagated tree. This workflow attempts **no automatic rollback**, and no archive is recorded for this run before live verification passes."
+              echo ""
+              echo "- Expected build: \`$EXPECTED_BUILD\`"
+              echo "- Expected artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
+              echo "- Inspect $SITE_URL and the verification output in this step."
+              echo "- Known-good recovery: run **Sync and deploy PDF Viewer** with \`rollback_to=<build ID>\` for an archive in the \`$ARCHIVE_RELEASE\` release. The archived tree is restored and browser-tested before deployment; full live verification follows and also fails without automatic rollback if it does not match."
+              echo "- If that rollback should remain instead of the newer upstream, set repository variable \`AUTO_UPDATE=false\` before (or immediately after) the rollback; otherwise the next scheduled run will normally update again."
+              echo "- To retry the candidate, fix the cause and dispatch with \`force=true\` (or wait for the next scheduled sync). A later run rebuilds/redeploys when the live record differs from upstream or the exact archive marker is missing."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           {
             echo ""
             echo "## Live deployment verified"
             echo ""
             echo "- Site: $SITE_URL"
             echo "- Build: \`$EXPECTED_BUILD\`"
-            echo "- Every SW precached file and OCR runtime file was fetched from GitHub Pages and matched its live \`version.json\` hash."
-            echo "- The live record only becomes authoritative after this verification; if it had failed, the job would fail and no archive would be recorded."
+            echo "- Artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
+            echo "- Every SW precached file, \`sw.js\`, every OCR runtime file and \`.nojekyll\` was fetched from GitHub Pages, matched its live \`version.json\` hash, and reproduced this exact full-tree digest."
+            echo "- If verification had failed, this job would fail and the archive job would not run; no automatic rollback is attempted on failure."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MODE" = "rollback" ]; then
+            {
+              echo ""
+              echo "**Rollback reminder:** set repository variable \`AUTO_UPDATE=false\` to keep this older build live; otherwise the next scheduled run will normally redeploy the newer upstream. Manual dispatch and rollback remain available while paused."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Explain incomplete deployment and manual recovery
+        if: failure() && steps.live_verify.outcome != 'failure'
+        run: |
+          {
+            echo ""
+            echo "## Deployment did not complete"
+            echo ""
+            echo "A deploy-job step before live verification failed. Live verification did not complete and no archive was recorded for this run. This workflow performs **no automatic rollback**."
+            echo ""
+            echo "Treat GitHub Pages as unverified: check $SITE_URL/version.json and this job's logs. Re-run to retry the candidate, or restore an older archive by dispatching this workflow with \`rollback_to=<build ID>\` from the \`$ARCHIVE_RELEASE\` release. Set \`AUTO_UPDATE=false\` if the rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"
 
   archive:
@@ -323,6 +409,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ needs.build-and-test.outputs.build_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}
         run: |
           set -euo pipefail
           SITE="$RUNNER_TEMP/site"
@@ -332,6 +419,11 @@ jobs:
           ARCHIVE=$(find "$RELEASE_DIR" -maxdepth 1 -type f -name 'pdf-viewer-*.tar.gz' -print -quit)
           test -n "$ARCHIVE"
           ARCHIVE_NAME=$(basename "$ARCHIVE")
+          EXPECTED_ARCHIVE="pdf-viewer-${BUILD_ID}-${EXPECTED_ARTIFACT_DIGEST}.tar.gz"
+          if [ "$ARCHIVE_NAME" != "$EXPECTED_ARCHIVE" ]; then
+            echo "packed archive $ARCHIVE_NAME does not match the live-verified candidate $EXPECTED_ARCHIVE" >&2
+            exit 1
+          fi
           if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Verified PDF Viewer build archives" \
@@ -372,6 +464,27 @@ jobs:
             echo "## Rollback archive recorded"
             echo ""
             echo "- Asset: \`$ARCHIVE_NAME\` in release \`$ARCHIVE_RELEASE\`"
+            echo "- Build ID: \`$BUILD_ID\`; artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
             echo "- Retention: newest 3 builds; one archive per build ID."
-            echo "- Restore: run this workflow with \`rollback_to\` set to the build ID; the candidate is re-tested and verified live before it replaces the site."
+            echo "- Restore: run this workflow with \`rollback_to\` set to the build ID; the archived tree is restored and tested before deployment, then live-verified. A failure is not an automatic rollback."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report archive failure and manual follow-up
+        if: failure()
+        env:
+          BUILD_ID: ${{ needs.build-and-test.outputs.build_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}
+        run: |
+          EXPECTED_ARCHIVE="pdf-viewer-${BUILD_ID}-${EXPECTED_ARTIFACT_DIGEST}.tar.gz"
+          {
+            echo ""
+            echo "## Archive step failed — verified site is already live"
+            echo ""
+            echo "The build and deploy jobs (including full live verification) succeeded before this archive job failed. No automatic rollback occurs; the failure is about recording or pruning its rollback archive."
+            echo ""
+            echo "- Candidate: \`$BUILD_ID\`, digest \`$EXPECTED_ARTIFACT_DIGEST\`"
+            echo "- Expected asset: \`$EXPECTED_ARCHIVE\` in release \`$ARCHIVE_RELEASE\`."
+            echo "- If that asset exists, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
+            echo "- If the asset is absent, the next scheduled/manual check rebuilds and redeploys because the exact marker is missing; a manual \`force=true\` run retries immediately."
+            echo "- To restore an older archived build, dispatch with \`rollback_to=<build ID>\`; set \`AUTO_UPDATE=false\` if that rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"

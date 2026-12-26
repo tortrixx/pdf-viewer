@@ -30,6 +30,8 @@ import verify as static_verify
 from core import IntegrityError
 
 ARCHIVE_RE = re.compile(r"^pdf-viewer-(?P<build>.+)-(?P<digest>[0-9a-f]{64})\.tar\.gz$")
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024  # compressed asset cap; the current archive is ~20 MiB
+MAX_ARCHIVE_MEMBERS = 1024  # the current site has 113 regular files
 
 
 def _archive_name(build_id: str, artifact_digest: str) -> str:
@@ -94,6 +96,10 @@ def restore(release_dir: Path, build_id: str, out: Path) -> dict:
     if not match or match.group("build") != build_id:
         raise IntegrityError(f"unexpected archive filename: {archive.name}")
     expected_digest = match.group("digest")
+    if archive.is_symlink() or not archive.is_file():
+        raise IntegrityError(f"archive is not a regular file: {archive}")
+    if archive.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise IntegrityError(f"compressed archive is too large ({archive.stat().st_size} bytes)")
     if out.exists():
         raise IntegrityError(f"restore output already exists: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -101,9 +107,13 @@ def restore(release_dir: Path, build_id: str, out: Path) -> dict:
     try:
         seen: set[str] = set()
         total = 0
+        entries = 0
         try:
             with tarfile.open(archive, "r:gz") as tar:
                 for member in tar:
+                    entries += 1
+                    if entries > MAX_ARCHIVE_MEMBERS:
+                        raise IntegrityError(f"archive has too many entries (limit {MAX_ARCHIVE_MEMBERS})")
                     if not member.isfile():
                         raise IntegrityError(f"archive contains a non-regular entry: {member.name!r}")
                     rel = core.validate_site_path(member.name)

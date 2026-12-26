@@ -90,7 +90,7 @@ completeness and are not claimed as shipped here.
 ## 4. `spell.06bf3b3954bf.wasm` and MPL-2.0 source
 
 `spell.06bf3b3954bf.wasm` (SHA-256
-`06bf3b3954bfc3e1cb9c308fe35df6369350efb4cb5e8cd3503945ac247a36bf`, 200,919 bytes) is an
+`06bf3b3954bfc3e1cb9c308fe35df6369350efb4cb5e8cd3503945ac247a36bf`, 201,919 bytes) is an
 upstream web side-module. It is built from Rune's MIT-licensed `tools/spell-wasm` wrapper and the
 **MPL-2.0** crate `spellbook` 0.4.2. The web output did not carry an MPL notice or a source link;
 this mirror adds them:

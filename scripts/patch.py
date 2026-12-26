@@ -4,7 +4,7 @@
 Inputs are the untouched sync tree (raw/) and its upstream.json provenance. The input is never
 modified. The output is a complete site tree ready for static verification and the browser tests.
 Every textual hunk requires exactly one match; an upstream change fails loudly instead of silently
-producing a broken build. Only the files listed in ADAPTER_META (plus version.json) change.
+producing a broken build. Only the files listed in ADAPTER_FILES_MODIFIED/ADDED change.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ from core import IntegrityError
 class PatchError(IntegrityError):
     """An adaptation anchor did not match the expected upstream code exactly once."""
 
-
-ADAPTER_VERSION = core.ADAPTER_VERSION
 
 # --- pwa.js: expose a queue-add for the adapter. No existing behaviour is changed. -------------
 PWA_OLD = """  /** The files the app was opened with since the last call, as [name, bytes] pairs. */
@@ -126,7 +124,7 @@ OCR_BASE_NEW = """// pdf-viewer: OCR models are not bundled with this mirror. Re
 export const DEFAULT_MODEL_BASE = new URL("../models/", import.meta.url).href;
 """
 
-ADAPTER_FILES_MODIFIED = ("pwa.js", "drive.js", "index.html", "ocr/ocr-storage.js")
+ADAPTER_FILES_MODIFIED = ("pwa.js", "drive.js", "index.html", "sw.js", "ocr/ocr-storage.js")
 ADAPTER_FILES_ADDED = ("remote-pdf.js", ".nojekyll", "version.json")
 EXPECTED_CHANGED_SERVED = frozenset({"pwa.js", "drive.js"})
 EXPECTED_ADDED_SERVED = frozenset({"remote-pdf.js"})
@@ -221,7 +219,7 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
         actual = core.sha256_file(p)
         if actual != extra.get("sha256"):
             raise PatchError(f"raw extra resource hash mismatch for {path}")
-        if actual in expected_extra_paths:
+        if path in expected_extra_paths:
             raise PatchError("duplicate extra resource")
         expected_extra_paths.add(path)
         expected[path] = actual

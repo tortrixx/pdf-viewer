@@ -17,7 +17,6 @@ import argparse
 import http.client
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -25,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import core
@@ -509,13 +508,13 @@ def fetch_deployed(site_url: str, opener: urllib.request.OpenerDirector | None =
         index_text = index_bytes.decode("utf-8")
         if core.extract_meta(index_text, "build-version") != build_id:
             raise SyncError("live index.html build-version does not match deployed version.json")
-        parsed_sw = core.parse_sw(sw_bytes.decode("utf-8"))
-        if parsed_sw["version"] != build_id:
-            raise SyncError("live sw.js VERSION does not match deployed version.json")
         computed = core.verify_upstream_build(index_text, sw_bytes.decode("utf-8"))
         if computed["build_id"] != build_id:
             raise SyncError("live build ID does not match its files")
-        if core.manifest_digest(parsed_sw["entries"]) != integrity.get("manifest_sha256"):
+        if (
+            core.manifest_digest(computed["entries"]) != integrity.get("manifest_sha256")
+            or len(computed["entries"]) != integrity.get("manifest_count")
+        ):
             raise SyncError("live sw.js FILES does not match deployed version.json")
         result.update({
             "ok": True,
