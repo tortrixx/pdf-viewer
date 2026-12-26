@@ -373,6 +373,9 @@ jobs:
 
       - name: Explain incomplete deployment and manual recovery
         if: failure() && steps.live_verify.outcome != 'failure'
+        env:
+          EXPECTED_BUILD: ${{ needs.build-and-test.outputs.build_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build-and-test.outputs.artifact_digest }}
         run: |
           {
             echo ""
@@ -380,6 +383,7 @@ jobs:
             echo ""
             echo "A deploy-job step before live verification failed. Live verification did not complete and no archive was recorded for this run. This workflow performs **no automatic rollback**."
             echo ""
+            echo "- Expected candidate: \`$EXPECTED_BUILD\` / \`$EXPECTED_ARTIFACT_DIGEST\`"
             echo "Treat GitHub Pages as unverified: check $SITE_URL/version.json and this job's logs. Re-run to retry the candidate, or restore an older archive by dispatching this workflow with \`rollback_to=<build ID>\` from the \`$ARCHIVE_RELEASE\` release. Set \`AUTO_UPDATE=false\` if the rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"
 

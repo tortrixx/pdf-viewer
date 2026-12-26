@@ -477,6 +477,12 @@ class ArchiveTests(FixtureCase):
 
     def test_archive_compressed_size_and_member_count_limits(self) -> None:
         _, _, version, site, _, _ = self.build_site()
+        with mock.patch.object(archive, "MAX_ARCHIVE_BYTES", 16):
+            with self.assertRaises(core.IntegrityError) as caught:
+                archive.pack(site, self.td / "pack-too-big")
+            self.assertIn("packed archive is too large", str(caught.exception))
+            self.assertEqual(list((self.td / "pack-too-big").glob("*.tar.gz")), [])
+
         out = self.td / "release"
         archive.pack(site, out)
         with mock.patch.object(archive, "MAX_ARCHIVE_BYTES", 16):

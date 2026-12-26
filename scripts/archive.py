@@ -30,7 +30,9 @@ import verify as static_verify
 from core import IntegrityError
 
 ARCHIVE_RE = re.compile(r"^pdf-viewer-(?P<build>.+)-(?P<digest>[0-9a-f]{64})\.tar\.gz$")
-MAX_ARCHIVE_BYTES = 256 * 1024 * 1024  # compressed asset cap; the current archive is ~20 MiB
+# A synced raw tree is capped at 256 MiB; allow for the small local files and tar/gzip framing.
+# The current archive is ~20 MiB. Enforce the same cap when packing and when restoring.
+MAX_ARCHIVE_BYTES = 300 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 1024  # the current site has 113 regular files
 
 
@@ -65,6 +67,9 @@ def pack(site: Path, out: Path) -> dict:
                         info.uid = info.gid = 0
                         info.uname = info.gname = ""
                         tar.addfile(info, io.BytesIO(data))
+        temp_size = temp.stat().st_size
+        if temp_size > MAX_ARCHIVE_BYTES:
+            raise IntegrityError(f"packed archive is too large ({temp_size} bytes, limit {MAX_ARCHIVE_BYTES})")
         os.replace(temp, target)
         archive_sha = core.sha256_file(target)
         return {
