@@ -33,7 +33,7 @@ ARCHIVE_RE = re.compile(r"^pdf-viewer-(?P<build>.+)-(?P<digest>[0-9a-f]{64})\.ta
 # A synced raw tree is capped at 256 MiB; allow for the small local files and tar/gzip framing.
 # The current archive is ~20 MiB. Enforce the same cap when packing and when restoring.
 MAX_ARCHIVE_BYTES = 300 * 1024 * 1024
-MAX_ARCHIVE_MEMBERS = 1024  # the current site has 113 regular files
+MAX_ARCHIVE_MEMBERS = 1024
 
 
 def _archive_name(build_id: str, artifact_digest: str) -> str:

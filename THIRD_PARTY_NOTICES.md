@@ -38,9 +38,8 @@ upstream licence files, is byte-identical to the synced upstream build:
   untouched.
 - `drive.js` — Google OAuth is restricted to Anomaly's own hosts; on this self-hosted origin
   Drive operations reject locally with a clear message before any Google request. See §7.
-- `ocr/ocr-storage.js` — the OCR model base is changed from
-  `https://anoma.ly/release/darkline/files/` to the same-origin `../models/`. OCR models are not
-  distributed here; see §6.
+- `snippets/reader-desktop-*/inline2.js` — the OCR import reports unavailability through
+  the existing failure handler. The main WASM and its required JS exports remain intact.
 - `index.html` — loads the new `remote-pdf.js` module, replaces the first-visit notice's Drive /
   `../privacy/` fine print with an unofficial-copy notice and links to upstream privacy and these notices, and is
   re-stamped with the local build ID.
@@ -155,28 +154,24 @@ lines and every licence file for the prebuilt web output. We did not rebuild the
 regenerate one. The crate list above, the standard licences, and the bundled notices are
 reproduced; for a specific crate's copyright line or additional notice, consult that exact
 crate/version in the upstream locked source (`anomalyco/darkline` at the mapped production
-commit, and `anomalyco/rune` at the pinned revision). The separately built
-`ocr_bg.wasm`, `plugins_bg.wasm` and `sign_bg.wasm` dependency graphs are not covered by the
+commit, and `anomalyco/rune` at the pinned revision). The separate
+`plugins_bg.wasm`, `sign_bg.wasm` and legacy `ocr_bg.wasm` dependency graphs are not covered by the
 embedded reader-desktop list; upstream's `deny.toml` explicitly says licences are not checked.
 The `p12-keystore` crate declares MIT/Apache-2.0 in metadata but carries no licence file in its
 published package at the pinned version.
 
 ## 6. OCR runtime and models
 
-The five OCR runtime files under `ocr/` (`ocr.js`, `ocr_bg.wasm`, `ocr-worker.js`,
-`ocr-bridge.js`, `ocr-storage.js`) are on-demand files from the same upstream web deployment;
-they are not in the upstream service-worker precache. They are recorded separately in
-`version.json` (`integrity.extras`, with source URLs and hashes) and are **not** claimed to be
-certified by the upstream `sw.js` manifest. `ocr-storage.js` is locally adapted (see §1).
+Adapter 2 omits the separate OCR runtime and the PaddlePaddle PP-OCR models. The upstream
+service worker does not precache these files. The application still contains its native OCR
+controls and JS bindings.
 
-The PaddlePaddle PP-OCR ONNX **models are not mirrored**. Upstream's `models/ocr/NOTICE.txt`
-states they are Apache-2.0 (FP16 files being deterministic conversions of Apache-2.0 exports),
-but they are large, are served by Anomaly's release service, and are not part of the web build
-snapshot. Because the local runtime points at `models/` beside `ocr/` (`/pdf-viewer/models/`
-for this deployment), which is empty, OCR attempts fail locally with a model 404 and do not
-leak a request to Anomaly. No OCR-model
-licence obligation arises from this distribution; if you add models, add their NOTICE,
-manifest, Apache-2.0 text, and the OCR module's dependency notices.
+Adapter 1 archives remain available for rollback while retained. They include upstream
+`ocr.js`, `ocr_bg.wasm`, `ocr-worker.js`, `ocr-bridge.js` and a modified `ocr-storage.js`
+under `ocr/`. The latter redirects model lookup to same-origin `../models/`. These files
+have separate hashes in the archived `version.json` outside the upstream SW manifest.
+Those archives contain no models. Any future model distribution requires separate review
+of the upstream Apache-2.0 terms, model NOTICE, manifest and dependency notices.
 
 ## 7. Google Drive
 

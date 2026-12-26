@@ -1,6 +1,6 @@
 """Shared constants and integrity helpers for pdf-viewer.
 
-The build rules here mirror Darkline's scripts/web.sh (production v1.6.0). Keeping the hashing in
+The build rules here mirror Darkline's scripts/web.sh (production v1.6.1). Keeping the hashing in
 one small stdlib-only module means sync.py, patch.py, verify.py and archive.py all agree on what
 the build ID and artifact digest mean.
 """
@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urljoin, urlsplit
 
 PROJECT = "pdf-viewer"
-ADAPTER_VERSION = "1"
+ADAPTER_VERSION = "2"
 
 UPSTREAM_BASE = "https://anoma.ly/darkline/app/"
 UPSTREAM_PATH_PREFIX = "/darkline/app/"
@@ -50,16 +50,9 @@ TYPES = {
     ".svg": "image/svg+xml",
 }
 
-# OCR is built by the same web.sh but deliberately left out of the upstream precache list. These
-# files are mirrored beside the app so the on-demand module resolves; the models themselves are
-# NOT mirrored, and the adapted runtime looks for them beside ocr/ instead of Anomaly's service.
-EXTRA_RESOURCES = (
-    "ocr/ocr.js",
-    "ocr/ocr_bg.wasm",
-    "ocr/ocr-worker.js",
-    "ocr/ocr-bridge.js",
-    "ocr/ocr-storage.js",
-)
+# Keep the wasm-bindgen exports. The upstream catch reports loadFailed to the native UI.
+OCR_IMPORT = "import(new URL('./ocr/ocr-bridge.js', document.baseURI).href)"
+OCR_DISABLED = "Promise.reject(new Error('OCR is unavailable in this viewer.'))"
 
 RESERVED_MANIFEST_PATHS = frozenset({"index.html", "sw.js", "reload.js", "version.json"})
 EXCLUDED_FIRST_PARTS = frozenset({"ocr", "models"})
@@ -125,7 +118,7 @@ def validate_manifest_path(path: object, *, allow_root: bool = False) -> str:
 
 
 def validate_site_path(path: object) -> str:
-    """Validate a relative site path (used for extra files such as OCR and archive entries)."""
+    """Validate a relative site path (used for archive entries)."""
     if not isinstance(path, str) or not path or len(path) > 512:
         raise IntegrityError("site path must be a non-empty string of reasonable length")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
@@ -318,11 +311,11 @@ def manifest_digest(entries: list[dict]) -> str:
     return h.hexdigest()
 
 
-def extras_digest(extras: list[dict]) -> str:
-    h = hashlib.sha256()
-    for extra in sorted(extras, key=lambda x: x["path"]):
-        h.update(f"{extra['path']}\0{extra['sha256']}\0{extra['type']}\n".encode("utf-8"))
-    return h.hexdigest()
+def ocr_snippet(paths) -> str:
+    matches = [p for p in paths if p.startswith("snippets/reader-desktop-") and p.endswith("/inline2.js")]
+    if len(matches) != 1:
+        raise IntegrityError("expected one desktop OCR binding, review upstream snippets")
+    return matches[0]
 
 
 def is_served_asset(path: str) -> bool:

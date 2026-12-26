@@ -15,6 +15,7 @@ Requires the dev dependency `playwright` (plus `playwright install chromium`). U
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import shutil
 import struct
@@ -338,7 +339,9 @@ class TestHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                 return
             if name == "octet-stream.pdf":
-                self._send(200, state.pdfs["test.pdf"].data, "application/octet-stream")
+                # Encoded Content-Length must not cap the decoded PDF buffer.
+                self._send(200, gzip.compress(state.pdfs["test.pdf"].data), "application/octet-stream",
+                           headers={"Content-Encoding": "gzip"})
                 return
             if name in state.pdfs:
                 if name == "slow.pdf":
@@ -408,6 +411,7 @@ class Runner:
         self.base = f"{self.origin}/pdf-viewer/"
         version = core.read_json(self.site / "version.json")
         self.build_id = version["build_id"]
+        self.legacy = version["adapter"]["version"] == "1"
         self.manifest_count = version["integrity"]["manifest_count"]
         self.external_requests: list[str] = []
         self.console: list[tuple[str, str]] = []
@@ -892,45 +896,26 @@ def test_mobile(r: Runner, browser) -> None:
 
 
 def test_on_demand_degradation(r: Runner, browser) -> None:
-    """OCR runtime resolves locally without models; Drive refuses locally without touching Google.
-
-    This exercises the critical loading paths of the two optional upstream services. It does not
-    claim OCR inference (models intentionally not mirrored) or Google Drive (disabled) work.
-    """
+    """Verify local failure without fetching a runtime, model or OAuth script."""
     ctx = r.new_context(browser, dismiss_notice=True)
     page = ctx.new_page()
     r.attach(page)
     r.state.reset()
     page.goto(r.base, wait_until="load", timeout=60_000)
     r.wait_ar(page, lambda s: "Open a PDF" in s or "Back" in s, label="app for degradation checks")
-    info = page.evaluate(
-        """async () => {
-            const storage = await import('./ocr/ocr-storage.js');
-            const pack = storage.resolvePack({pack: 'tiny'});
-            const runtime = {};
-            for (const path of ['ocr/ocr.js', 'ocr/ocr_bg.wasm', 'ocr/ocr-worker.js', 'ocr/ocr-bridge.js', 'ocr/ocr-storage.js']) {
-                const res = await fetch('./' + path, {cache: 'no-store'});
-                runtime[path] = {status: res.status, type: res.headers.get('content-type') || ''};
-            }
-            let modelStatus = null, modelError = null;
-            try {
-                const res = await fetch(pack.files[0].url, {cache: 'no-store'});
-                modelStatus = res.status;
-            } catch (e) { modelError = String(e); }
-            return {
-                base: storage.DEFAULT_MODEL_BASE,
-                files: pack.files.map(f => f.url),
-                runtime, modelStatus, modelError,
-            };
-        }"""
-    )
-    expected_base = r.base + "models/"
-    r.check("OCR model base is same-origin", info["base"] == expected_base, f"{info['base']} != {expected_base}")
-    r.check("OCR model URLs are all under /models/", all(u.startswith(expected_base) for u in info["files"]), str(info["files"]))
-    r.check("OCR runtime files load from the mirror", all(v["status"] == 200 for v in info["runtime"].values()), str(info["runtime"]))
-    r.check("OCR wasm served with application/wasm", "application/wasm" in info["runtime"]["ocr/ocr_bg.wasm"]["type"], str(info["runtime"]["ocr/ocr_bg.wasm"]))
-    r.check("OCR model request fails locally (404), not at Anomaly", info["modelStatus"] == 404 and info["modelError"] is None, str(info)[:300])
-    r.record("OCR runtime + models degrade locally", f"5 runtime files 200; model base {info['base']}; first model URL -> 404")
+    if not r.legacy:
+        # Use an isolated module instance so the app cannot drain the event before we inspect it.
+        snippet = core.ocr_snippet(core.all_site_files(r.site))
+        events = page.evaluate("""async path => {
+            const ocr = await import("./" + path + "?test");
+            ocr.readerOcrLoad();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            return JSON.parse(ocr.readerOcrTakeEvents());
+        }""", snippet)
+        r.check("OCR loader reports terminal failure", [e["type"] for e in events] == ["loadFailed"], str(events))
+        r.check("no OCR downloads", not any(p.startswith(("/pdf-viewer/ocr/", "/pdf-viewer/models/"))
+                                            for p in r.state.hits.copy()))
+        r.record("OCR unavailable without runtime or model requests")
 
     drive = page.evaluate(
         """async () => {

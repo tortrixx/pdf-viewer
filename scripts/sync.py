@@ -7,7 +7,7 @@
 Discovery is the real Service Worker manifest (sw.js FILES), parsed as static JSON -- downloaded
 JavaScript is never executed. Hashes, the build ID and the worker template are cross-checked
 against the same rule scripts/web.sh uses. Two snapshots bracket every full download: if the
-production build (or the non-precached OCR runtime) changes mid-sync, the attempt is discarded and
+production build changes mid-sync, the attempt is discarded and
 retried; if it never settles, nothing is published.
 """
 
@@ -151,17 +151,8 @@ def fetch_url(
     raise SyncError(f"could not fetch {url} after {attempts} attempts: {last}")
 
 
-def _extra_url(path: str) -> str:
-    core.validate_site_path(path)
-    if path not in core.EXTRA_RESOURCES:
-        raise SyncError(f"unexpected on-demand resource: {path}")
-    url = urljoin(core.UPSTREAM_BASE, quote(path, safe="/"))
-    core.check_upstream_url(url)
-    return url
-
-
 def collect_snapshot(opener: urllib.request.OpenerDirector, nonce: str) -> dict:
-    """Fetch index + sw + on-demand OCR runtime once into memory and validate their structure."""
+    """Fetch index + sw once into memory and validate their structure."""
     index_url = _append_query(core.UPSTREAM_BASE, "check", f"{nonce}-index")
     sw_url = _append_query(urljoin(core.UPSTREAM_BASE, "sw.js"), "check", f"{nonce}-sw")
     index_bytes = fetch_url(opener, index_url, max_bytes=4 * 1024 * 1024)
@@ -178,41 +169,17 @@ def collect_snapshot(opener: urllib.request.OpenerDirector, nonce: str) -> dict:
     spell = [e["sha256"] for e in parsed["entries"] if e["path"].startswith("spell.") and e["path"].endswith(".wasm")]
     if spell != ["06bf3b3954bfc3e1cb9c308fe35df6369350efb4cb5e8cd3503945ac247a36bf"]:
         raise IntegrityError("spell module changed: review MPL source and THIRD_PARTY_NOTICES.md before syncing")
-    extras: dict[str, bytes] = {}
-    for path in core.EXTRA_RESOURCES:
-        url = _append_query(_extra_url(path), "check", f"{nonce}-{len(extras)}")
-        data = fetch_url(opener, url, max_bytes=16 * 1024 * 1024)
-        if path.endswith(".wasm") and not data.startswith(b"\x00asm"):
-            raise UpstreamChanged(f"upstream {path} is not a WebAssembly module")
-        extras[path] = data
-    extra_entries = [
-        {
-            "path": path,
-            "source": _extra_url(path),
-            "sha256": core.sha256_bytes(data),
-            "type": core.type_for(path),
-            "upstream_manifest": False,
-        }
-        for path, data in extras.items()
-    ]
     return {
         "index": index_bytes,
         "sw": sw_bytes,
         "parsed": parsed,
-        "extras": extras,
-        "extras_meta": extra_entries,
         "index_sha256": core.sha256_bytes(index_bytes),
         "sw_sha256": core.sha256_bytes(sw_bytes),
-        "extras_sha256": core.extras_digest(extra_entries),
     }
 
 
 def _same_snapshot(a: dict, b: dict) -> bool:
-    return (
-        a["index"] == b["index"]
-        and a["sw"] == b["sw"]
-        and a["extras"] == b["extras"]
-    )
+    return a["index"] == b["index"] and a["sw"] == b["sw"]
 
 
 def stable_snapshot(opener: urllib.request.OpenerDirector) -> dict:
@@ -231,7 +198,7 @@ def stable_snapshot(opener: urllib.request.OpenerDirector) -> dict:
             if _same_snapshot(first, second):
                 first["snapshot_attempts"] = attempt + 1
                 return first
-            last = UpstreamChanged("upstream index/sw/OCR changed between two snapshots")
+            last = UpstreamChanged("upstream index/sw changed between two snapshots")
         if attempt + 1 < STABLE_SNAPSHOT_ATTEMPTS:
             time.sleep(1 + attempt)
     raise SyncError(f"upstream did not remain stable while reading it: {last}")
@@ -279,23 +246,11 @@ def _download_tree(snapshot: dict, out: Path, opener: urllib.request.OpenerDirec
     total += len(snapshot["sw"])
     if total > core.MAX_UPSTREAM_TOTAL_BYTES:
         raise SyncError(f"upstream download exceeded {core.MAX_UPSTREAM_TOTAL_BYTES} bytes")
-    for extra in snapshot["extras_meta"]:
-        rel = core.validate_site_path(extra["path"])
-        data = snapshot["extras"][rel]
-        target = out / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        total += len(data)
-        if total > core.MAX_UPSTREAM_TOTAL_BYTES:
-            raise SyncError(f"upstream download exceeded {core.MAX_UPSTREAM_TOTAL_BYTES} bytes")
     # Verify every downloaded byte against the snapshot before asking whether upstream held still.
     for entry in entries:
         rel = "index.html" if entry["path"] == "./" else entry["path"]
         if core.sha256_file(out / rel) != entry["sha256"]:
             raise UpstreamChanged(f"downloaded {rel} changed while writing the staging tree")
-    for extra in snapshot["extras_meta"]:
-        if core.sha256_file(out / extra["path"]) != extra["sha256"]:
-            raise UpstreamChanged(f"downloaded {extra['path']} changed while writing the staging tree")
     wasm_file = out / parsed["wasm_path"]
     if not wasm_file.is_file() or wasm_file.stat().st_size != parsed["wasm_bytes"]:
         raise UpstreamChanged("downloaded app_bg.wasm size does not match index.html wasm-bytes")
@@ -418,8 +373,6 @@ def sync_upstream(out: Path, meta_path: Path, *, release_info: bool = True) -> d
                 "wasm_path": parsed["wasm_path"],
                 "wasm_bytes": parsed["wasm_bytes"],
                 "app_data_sha256": entry_by_path["app.data"]["sha256"],
-                "extras": first["extras_meta"],
-                "extras_sha256": first["extras_sha256"],
                 "release": release_mapping(parsed["app_version"]) if release_info else {"status": "skipped"},
                 "retrieved_at": now_utc(),
                 "downloaded_bytes": total,
@@ -428,7 +381,6 @@ def sync_upstream(out: Path, meta_path: Path, *, release_info: bool = True) -> d
                 "verification": {
                     "manifest_sha256": "upstream sw.js SHA-256 for every precached file",
                     "build_id": "recomputed from upstream index.html, sw.js template and FILES; exact match",
-                    "extras": "source recorded + local SHA-256 only; NOT certified by upstream sw.js",
                 },
             }
             # Move the verified tree, then the metadata, into place.
@@ -550,7 +502,6 @@ def evaluate_update(upstream: dict, deployed: dict, adapter: dict) -> dict:
         "index_sha256": upstream["index_sha256"],
         "sw_sha256": upstream["sw_sha256"],
         "manifest_sha256": core.manifest_digest(up["entries"]),
-        "extras_sha256": upstream["extras_sha256"],
     }
     if not deployed.get("ok") or not isinstance(deployed.get("version"), dict):
         return {"changed": True, "reason": f"deployed site is not a verified current record: {deployed.get('reason')}", "upstream": current}
@@ -565,14 +516,13 @@ def evaluate_update(upstream: dict, deployed: dict, adapter: dict) -> dict:
         (live_up.get("sw_sha256") == current["sw_sha256"], "upstream sw.js hash"),
         (live_up.get("index_sha256") == current["index_sha256"], "upstream index.html hash"),
         (live_up.get("manifest_sha256") == current["manifest_sha256"], "upstream manifest digest"),
-        (live_up.get("extras_sha256") == current["extras_sha256"], "on-demand OCR runtime digest"),
         (live_adapter.get("version") == adapter["version"], "adapter version"),
         (live_adapter.get("fingerprint") == adapter["fingerprint"], "adapter fingerprint"),
     ]
     failed = [name for ok, name in checks if not ok]
     if failed:
         return {"changed": True, "reason": "deployed record differs: " + ", ".join(failed), "upstream": current}
-    return {"changed": False, "reason": "upstream web build, OCR runtime and local adapter are unchanged since the verified deployment", "upstream": current}
+    return {"changed": False, "reason": "upstream web build and local adapter are unchanged since the verified deployment", "upstream": current}
 
 
 def find_verified_archive(build_id: str, artifact_digest: str, *, repo: str | None = None) -> dict:
@@ -620,7 +570,6 @@ def check_update(site_url: str, repo_root: Path, *, force: bool = False) -> dict
                 "index_sha256": snapshot["index_sha256"],
                 "sw_sha256": snapshot["sw_sha256"],
                 "manifest_sha256": core.manifest_digest(snapshot["parsed"]["entries"]),
-                "extras_sha256": snapshot["extras_sha256"],
             },
         }
     else:

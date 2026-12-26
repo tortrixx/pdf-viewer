@@ -22,7 +22,7 @@ overview; this file records the rules that keep the mirror small, reproducible a
   commits are fine.
 - Preserve upstream native UI and functionality. The only user-facing addition is the URL loader
   and its failure UI; the only degradations are Google Drive (unavailable on our origin) and OCR
-  models (not mirrored).
+  (runtime and models excluded).
 
 ## Synchronization and integrity
 
@@ -33,11 +33,11 @@ overview; this file records the rules that keep the mirror small, reproducible a
   paths, symlinks and non-regular files.
 - Bound each request to four attempts and a 45 s socket timeout. See `scripts/core.py` for
   size and count limits. A full download must match its manifest and have identical
-  index/SW/OCR snapshots on both sides. Retry transient failures or drift in fresh staging
+  index/SW snapshots on both sides. Retry transient failures or drift in fresh staging
   directories up to three times. Use a fresh output directory and separate metadata path.
-- Keep the five on-demand files in `core.EXTRA_RESOURCES`. They lie outside the upstream
-  manifest. Record their URLs and local hashes separately. An OCR-only change can leave
-  the build ID unchanged while changing the artifact digest.
+- Download the production precache plus `sw.js` only. Keep fonts, CMaps, spell, signing and
+  plugins in the upstream manifest. Desktop SW installation precaches all of them. Mobile
+  relies on HTTP caching and must not opt into that installation just to speed up reloads.
 - A GitHub Release tag is optional version-level evidence. The production branch head may
   differ from the deployed web bytes. Never mix installations or treat hashes as signatures.
 - When upstream changes, compare `scripts/web.sh` with `core.py`. Reconstruct the worker
@@ -75,9 +75,11 @@ Anchors and intended edits:
   `google-client-id` meta must remain empty; `patch.py` refuses a non-empty upstream value and
   `verify.py` re-asserts it. Enabling Drive is out of scope and would require a deliberate fork
   with your own OAuth client plus matching verification/test changes.
-- `ocr/ocr-storage.js`: `DEFAULT_MODEL_BASE = new URL("../models/", import.meta.url).href`.
-  It is not in the SW manifest; changing it changes only our extras list and artifact digest.
-  Never re-add a call to Anomaly's release service.
+- Keep the WASM imports in `snippets/reader-desktop-*/inline2.js`. Replace exactly one
+  dynamic OCR import with a local rejection handled by its existing `loadFailed` catch.
+  Never load the bridge, worker, side WASM or model URLs. Check the event path and scan
+  rendering when the upstream binding changes. Static verification reverses the edit
+  and checks the original hash.
 - Add `remote-pdf.js` byte-for-byte from `patches/remote-pdf.js`, `.nojekyll`, then `version.json`.
 
 `remote-pdf.js` requirements (keep in sync with browser tests):
@@ -100,7 +102,9 @@ Anchors and intended edits:
   `application/pdf`, `application/x-pdf` or `application/octet-stream`; `%PDF-` must occur in
   the first 1024 bytes (checked as soon as that window arrives, before buffering the full body).
   Require streaming support. Enforce 100 MiB by Content-Length and received bytes.
-  Abort on rejection, including failures before the first read.
+  Abort on rejection, including failures before the first read. For known, unencoded
+  lengths a BYOB reader fills one transferable buffer and verifies EOF. Keep chunked
+  reading for compressed or unknown lengths and browsers without BYOB fetch support.
 - On success call `globalThis.__readerPwa.launch(name, bytes)`. The native desktop/mobile polls
   drain `takeLaunched()` and open the file. No SW cache, IndexedDB, localStorage of PDF bytes or
   backend is involved. Do not mutate the URL on success/failure; reload/deep links re-fetch.
@@ -165,9 +169,13 @@ Anchors and intended edits:
   size, member count, path, regular-file and size limits, filename and internal digests,
   and static checks before moving the restored tree into place. Never patch old archives
   or compare them to the current adapter fingerprint.
+- Keep version record schema 1. Adapter 2 omits `extras` and `extras_sha256` from both
+  upstream and local integrity records. The adapter version and fingerprint force the
+  transition. Only adapter 1 rollback archives include five OCR files. Verify their exact
+  paths, hashes and local model base before deployment, and include them in live checks.
 - Gate both paths on static verification and real Chromium tests. Transfer the tested tree
   including `.nojekyll`. Deploy rechecks static integrity against the build job's ID and
-  digest. Live verification fetches all precache entries, SW, OCR runtime and `.nojekyll`
+  digest. Live verification fetches all precache entries, SW, legacy extras and `.nojekyll`
   and recomputes the digest. Only `version.json` itself is excluded. Its metadata is not
   authenticated by the digest.
 - Only a live-verified sync can pack and upload a matching archive. Retain three distinct

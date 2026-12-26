@@ -221,7 +221,7 @@ jobs:
               f"- Artifact digest: `{version['integrity']['artifact_digest']}`",
               f"- Upstream web build: `{version['upstream']['build_id']}`",
               f"- Adapter: `{version['adapter']['version']}` (`{version['adapter']['fingerprint'][:12]}…`)",
-              f"- Size: {static['mib']} MiB in {static['files']} files ({static['precache_entries']} precache entries + {static['extras']} OCR runtime files)",
+              f"- Size: {static['mib']} MiB in {static['files']} files ({static['precache_entries']} precache entries)",
               f"- Static verification: passed",
               f"- Browser verification: passed ({browser['duration_seconds']}s, {browser['checks'][-1]['name'] if browser.get('checks') else ''})",
               f"- Reason: {os.environ.get('REASON', '')}",
@@ -261,7 +261,7 @@ jobs:
               echo ""
               echo "$REASON"
               echo ""
-              echo "The live site's version.json and its index.html/sw.js were verified against the current upstream web build and the local adapter, and the exact deployed artifact has its verified rollback archive (the marker written only after a successful deploy + full live check). Only the version/index/sw/OCR-runtime snapshots were read; the precached site files were not bulk-downloaded."
+              echo "The live site's version.json and its index.html/sw.js were verified against the current upstream web build and the local adapter, and the exact deployed artifact has its verified rollback archive (the marker written only after a successful deploy + full live check). Only the version/index/sw snapshots were read; the precached site files were not bulk-downloaded."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -360,7 +360,7 @@ jobs:
             echo "- Site: $SITE_URL"
             echo "- Build: \`$EXPECTED_BUILD\`"
             echo "- Artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
-            echo "- Every SW precached file, \`sw.js\`, every OCR runtime file and \`.nojekyll\` was fetched from GitHub Pages, matched its live \`version.json\` hash, and reproduced this exact full-tree digest."
+            echo "- All SW precached files, \`sw.js\`, any legacy archive extras and \`.nojekyll\` were fetched from GitHub Pages and verified against the candidate full-tree digest."
             echo "- If verification had failed, this job would fail and the archive job would not run; no automatic rollback is attempted on failure."
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$MODE" = "rollback" ]; then
@@ -434,11 +434,11 @@ jobs:
           fi
           gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
           # Bound retention to newest 3 archive assets. Also remove older archives of the same build
-          # ID (possible when only the non-precached OCR runtime changed): one archive per build.
+          # ID. Keep one archive per build.
           view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets | map(select(.state == "uploaded" and .size > 0)) | sort_by(.createdAt) | reverse | .[].name')
           grep -Fxq "$ARCHIVE_NAME" <<< "$view" || { echo "uploaded archive not found" >&2; exit 1; }
-          # A previous failed prune can leave multiple OCR revisions of any build.
+          # A previous failed prune can leave multiple revisions of any build.
           kept=("$BUILD_ID")
           while IFS= read -r name; do
             [[ "$name" != "$ARCHIVE_NAME" ]] || continue

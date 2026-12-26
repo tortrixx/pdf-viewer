@@ -156,13 +156,6 @@ MANIFEST = {
     "file_handlers": [{"action": "./", "accept": {"application/pdf": [".pdf"]}}],
 }
 
-OCR_JS = "// miniature test OCR runtime\nexport const ok = true;\n"
-OCR_WASM = b"\x00asm\x01\x00\x00\x00" + b"ocr-wasm-test"
-OCR_STORAGE = """// test OCR storage with the real upstream model-base anchor.
-export const DEFAULT_MODEL_BASE = "https://anoma.ly/release/darkline/files/";
-export function ok() { return true; }
-"""
-
 
 def make_upstream(
     *,
@@ -170,6 +163,7 @@ def make_upstream(
     marker: str = "alpha",
     break_pwa: bool = False,
     break_drive: bool = False,
+    break_ocr: bool = False,
     google_client_id: str = "",
 ) -> tuple[dict[str, bytes], dict]:
     """Build a raw upstream tree + sync metadata following the real build rule."""
@@ -209,17 +203,12 @@ def make_upstream(
         "locales/en.bin": b"locale-bytes",
         "plugins/plugins.js": "export {};\n".encode(),
         "sign/sign.js": "export {};\n".encode(),
-        "snippets/test/inline0.js": "export {};\n".encode(),
+        "snippets/reader-desktop-test/inline2.js": b"loading = import(new URL('./ocr/ocr-bridge.js', document.baseURI).href)\n",
         "spell.0123456789ab.wasm": b"\x00asm\x01\x00\x00\x00spell",
         wasm_path: wasm,
     })
-    extras: dict[str, bytes] = {
-        "ocr/ocr.js": OCR_JS.encode(),
-        "ocr/ocr_bg.wasm": OCR_WASM,
-        "ocr/ocr-worker.js": b"// ocr worker\n",
-        "ocr/ocr-bridge.js": b"// ocr bridge\n",
-        "ocr/ocr-storage.js": OCR_STORAGE.encode(),
-    }
+    if break_ocr:
+        files[core.ocr_snippet(files)] = b"export function readerOcrLoad() {}"
     page_pre = (
         INDEX_HTML.replace("%WASM_BYTES%", str(len(wasm)))
         .replace("%WASM_PATH%", "./" + wasm_path)
@@ -234,17 +223,6 @@ def make_upstream(
     tree = dict(files)
     tree["index.html"] = page.encode()
     tree["sw.js"] = sw.encode()
-    tree.update(extras)
-    extras_meta = [
-        {
-            "path": path,
-            "source": core.UPSTREAM_BASE + path,
-            "sha256": core.sha256_bytes(data),
-            "type": core.type_for(path),
-            "upstream_manifest": False,
-        }
-        for path, data in extras.items()
-    ]
     meta = {
         "schema": 1,
         "origin": core.UPSTREAM_BASE,
@@ -258,8 +236,6 @@ def make_upstream(
         "wasm_path": wasm_path,
         "wasm_bytes": len(wasm),
         "app_data_sha256": core.sha256_bytes(app_data),
-        "extras": extras_meta,
-        "extras_sha256": core.extras_digest(extras_meta),
         "release": {"status": "skipped", "note": "offline fixture"},
         "retrieved_at": "2026-01-01T00:00:00Z",
         "downloaded_bytes": sum(len(x) for x in tree.values()),
@@ -277,18 +253,14 @@ def write_tree(tree: dict[str, bytes], root: Path) -> None:
         path.write_bytes(data)
 
 
-def snapshot_from(tree: dict[str, bytes], meta: dict) -> dict:
+def snapshot_from(tree: dict[str, bytes], _meta: dict) -> dict:
     parsed = core.verify_upstream_build(tree["index.html"].decode(), tree["sw.js"].decode())
-    extras = {p: tree[p] for p in core.EXTRA_RESOURCES}
     return {
         "index": tree["index.html"],
         "sw": tree["sw.js"],
         "parsed": parsed,
-        "extras": extras,
-        "extras_meta": meta["extras"],
         "index_sha256": core.sha256_bytes(tree["index.html"]),
         "sw_sha256": core.sha256_bytes(tree["sw.js"]),
-        "extras_sha256": core.extras_digest(meta["extras"]),
     }
 
 

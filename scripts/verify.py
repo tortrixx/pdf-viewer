@@ -3,11 +3,11 @@
 
   verify.py --site DIR [--repo-root DIR]
       Verify a complete built site: version record, upstream build rule, SW manifest, every hash,
-      HTML references, manifest scope, SRI, OCR runtime provenance and GitHub Pages size limits.
+      HTML references, manifest scope, SRI, adapter changes and GitHub Pages size limits.
   verify.py live --site-url URL --expected-build ID --expected-artifact-digest SHA256
                  [--wait-seconds N] [--interval S]
       Poll the deployed Pages site until the expected build ID and full artifact digest are
-      served, then fetch the complete live tree (SW precache, sw.js, OCR runtime and .nojekyll),
+      served, then fetch the complete live tree (SW precache, sw.js, legacy extras and .nojekyll),
       verify every file against the live version.json and recompute the full artifact digest.
 """
 
@@ -35,6 +35,43 @@ USER_AGENT = "pdf-viewer-verify/1"
 def _expect(condition: bool, message: str) -> None:
     if not condition:
         raise IntegrityError(message)
+
+
+def legacy_extras(version: dict) -> list[dict]:
+    """Only adapter 1 archives carry files outside the precache and site metadata."""
+    adapter = version.get("adapter")
+    _expect(isinstance(adapter, dict) and adapter.get("version") in ("1", "2"), "unsupported adapter version")
+    upstream, integrity = version.get("upstream"), version.get("integrity")
+    _expect(isinstance(upstream, dict) and isinstance(integrity, dict), "invalid version record")
+    if adapter["version"] != "1":
+        for record in (upstream, integrity):
+            _expect("extras" not in record and "extras_sha256" not in record, "unexpected extras")
+        return []
+    original = _legacy_entries(upstream)
+    local = _legacy_entries(integrity)
+    for source, entry in zip(original, local):
+        path = entry["path"]
+        _expect(entry.get("upstream_sha256") == source["sha256"], f"legacy upstream hash mismatch: {path}")
+        changed = path == "ocr/ocr-storage.js"
+        _expect((entry["sha256"] != source["sha256"]) == changed and entry.get("adapted") is changed,
+                f"unexpected legacy adaptation: {path}")
+    return local
+
+
+def _legacy_entries(record: dict) -> list[dict]:
+    paths = ["ocr/ocr-bridge.js", "ocr/ocr-storage.js", "ocr/ocr-worker.js", "ocr/ocr.js", "ocr/ocr_bg.wasm"]
+    extras = record.get("extras")
+    _expect(isinstance(extras, list) and len(extras) == len(paths), "missing legacy OCR runtime")
+    _expect(all(isinstance(e, dict) and e.get("path") in paths for e in extras), "invalid legacy OCR path")
+    ordered = sorted(extras, key=lambda e: e["path"])
+    _expect([e["path"] for e in ordered] == paths, "legacy OCR list mismatch")
+    digest = hashlib.sha256()
+    for e in ordered:
+        _expect(e.get("type") == core.type_for(e["path"]) and e.get("upstream_manifest") is False, "invalid legacy OCR record")
+        _expect(isinstance(e.get("sha256"), str) and core.SHA256_RE.fullmatch(e["sha256"]), "invalid legacy OCR hash")
+        digest.update(f"{e['path']}\0{e['sha256']}\0{e['type']}\n".encode())
+    _expect(digest.hexdigest() == record.get("extras_sha256"), "legacy extras digest mismatch")
+    return ordered
 
 
 def verify_static(site: Path, repo_root: Path | None = None) -> dict:
@@ -110,7 +147,7 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     _expect(len(entries) == integrity.get("manifest_count"), "manifest_count mismatch")
     _expect(core.manifest_digest(entries) == integrity.get("manifest_sha256"), "FILES digest does not match version.json")
     # The upstream precache manifest is recorded in version.json; re-prove independently that the
-    # only precache changes are the two adapted files plus the new adapter module.
+    # only precache changes are the adapted files plus the new adapter module.
     _expect(isinstance(upstream.get("index_sha256"), str) and core.SHA256_RE.match(upstream["index_sha256"]), "upstream.index_sha256 missing/invalid")
     _expect(isinstance(upstream.get("sw_sha256"), str) and core.SHA256_RE.match(upstream["sw_sha256"]), "upstream.sw_sha256 missing/invalid")
     _expect(isinstance(upstream.get("manifest_sha256"), str) and core.SHA256_RE.match(upstream["manifest_sha256"]), "upstream.manifest_sha256 missing/invalid")
@@ -122,8 +159,14 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     new_map = {e["path"]: e["sha256"] for e in entries[1:]}
     _expect(set(new_map) - set(old_map) == {"remote-pdf.js"}, f"unexpected added precache files: {sorted(set(new_map) - set(old_map))}")
     _expect(set(old_map) - set(new_map) == set(), f"missing upstream precache files: {sorted(set(old_map) - set(new_map))}")
+    snippet = None if adapter["version"] == "1" else core.ocr_snippet(old_map)
     for path, old_hash in old_map.items():
-        if path in ("pwa.js", "drive.js"):
+        if path == snippet:
+            binding = (site / path).read_text(encoding="utf-8")
+            _expect(binding.count(core.OCR_DISABLED) == 1 and "ocr/ocr-bridge.js" not in binding, "OCR guard missing")
+            original = binding.replace(core.OCR_DISABLED, core.OCR_IMPORT)
+            _expect(core.sha256_bytes(original.encode()) == old_hash, "unexpected OCR binding change")
+        elif path in ("pwa.js", "drive.js"):
             _expect(new_map[path] != old_hash, f"{path} was expected to be adapted but matches upstream")
         else:
             _expect(new_map[path] == old_hash, f"unexpected content change vs upstream precache: {path}")
@@ -196,35 +239,16 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     for handler in manifest.get("file_handlers", []):
         _expect(handler.get("action") == "./", "manifest file_handlers.action must stay relative")
 
-    # OCR runtime: not precached, recorded separately; adapted model base and no external release URL.
-    final_extras = integrity.get("extras") or []
-    _expect(len(final_extras) == len(core.EXTRA_RESOURCES), "unexpected OCR extras count")
-    _expect([e["path"] for e in sorted(final_extras, key=lambda e: e["path"])] == sorted(core.EXTRA_RESOURCES), "OCR extras list mismatch")
-    _expect(core.extras_digest(final_extras) == integrity.get("extras_sha256"), "extras digest mismatch")
-    upstream_extras = {e["path"]: e["sha256"] for e in upstream.get("extras", [])}
-    _expect(core.extras_digest(upstream.get("extras", [])) == upstream.get("extras_sha256"), "upstream extras digest mismatch")
-    for extra in final_extras:
-        path = core.validate_site_path(extra["path"])
-        file = site / path
-        _expect(file.is_file(), f"OCR runtime file missing: {path}")
-        actual = core.sha256_file(file)
-        _expect(actual == extra["sha256"], f"OCR runtime hash mismatch: {path}")
-        _expect(extra["type"] == core.type_for(path), f"OCR runtime type mismatch: {path}")
-        _expect(extra.get("upstream_manifest") is False, f"OCR runtime must not claim upstream SW certification: {path}")
-        _expect(upstream_extras.get(path) == extra.get("upstream_sha256"), f"OCR upstream hash record mismatch: {path}")
-        if path != "ocr/ocr-storage.js":
-            _expect(actual == extra.get("upstream_sha256"), f"unexpected OCR runtime change: {path}")
-        else:
-            _expect(actual != extra.get("upstream_sha256") and extra.get("adapted") is True, "ocr-storage.js must record its adaptation")
-        if path.endswith(".wasm"):
-            _expect(file.read_bytes()[:4] == b"\x00asm", f"OCR wasm is not a WebAssembly module: {path}")
-    paths = set(files)
-    expected_all = {"index.html", "sw.js", "version.json", ".nojekyll"} | {e["path"] for e in entries[1:]} | set(core.EXTRA_RESOURCES)
-    _expect(paths == expected_all, f"site tree has unexpected or missing files: extra={sorted(paths - expected_all)}, missing={sorted(expected_all - paths)}")
-    ocr_storage = (site / "ocr/ocr-storage.js").read_text(encoding="utf-8")
-    _expect('DEFAULT_MODEL_BASE = new URL("../models/", import.meta.url).href;' in ocr_storage, "OCR model base is not same-origin")
-    _expect("anoma.ly/release" not in ocr_storage, "OCR runtime still points at Anomaly's release service")
-
+    extras = legacy_extras(version)
+    expected = {"index.html", "sw.js", "version.json", ".nojekyll"} | set(new_map) | {e["path"] for e in extras}
+    _expect(set(files) == expected, f"site tree mismatch: {sorted(set(files) ^ expected)}")
+    for extra in extras:
+        _expect(core.sha256_file(site / extra["path"]) == extra["sha256"], "legacy OCR hash mismatch")
+    if extras:
+        _expect((site / "ocr/ocr_bg.wasm").read_bytes().startswith(b"\x00asm"), "invalid legacy OCR WASM")
+        storage = (site / "ocr/ocr-storage.js").read_text(encoding="utf-8")
+        _expect('DEFAULT_MODEL_BASE = new URL("../models/", import.meta.url).href;' in storage
+                and "anoma.ly/release" not in storage, "unsafe legacy OCR model base")
     actual_digest = core.artifact_digest(site)
     _expect(actual_digest == integrity.get("artifact_digest"), "version.json artifact_digest does not match the tree")
 
@@ -237,7 +261,6 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
         "adapter_fingerprint": adapter["fingerprint"],
         "files": len(files),
         "precache_entries": len(entries),
-        "extras": len(final_extras),
         "bytes": total_bytes,
         "mib": round(total_bytes / (1024 * 1024), 2),
         "artifact_digest": actual_digest,
@@ -353,24 +376,7 @@ def verify_live_once(site_url: str, expected_build: str, expected_artifact_diges
                 live_hashes[path] = digest
     total = sum(sizes.values()) + len(sw_bytes)
 
-    raw_extras = integrity.get("extras")
-    if not isinstance(raw_extras, list) or len(raw_extras) != len(core.EXTRA_RESOURCES):
-        raise IntegrityError("live version.json does not list exactly the expected OCR runtime files")
-    extras: list[dict] = []
-    for extra in raw_extras:
-        if not isinstance(extra, dict):
-            raise IntegrityError("live OCR runtime record is malformed")
-        path = core.validate_site_path(extra.get("path"))
-        if extra.get("type") != core.type_for(path):
-            raise IntegrityError(f"live OCR runtime type mismatch: {path}")
-        if not isinstance(extra.get("sha256"), str) or not core.SHA256_RE.match(extra["sha256"]):
-            raise IntegrityError(f"live OCR runtime hash is malformed: {path}")
-        extras.append(extra)
-    if sorted(extra["path"] for extra in extras) != sorted(core.EXTRA_RESOURCES):
-        raise IntegrityError("live version.json OCR runtime paths do not match the expected on-demand files")
-    if core.extras_digest(extras) != integrity.get("extras_sha256"):
-        raise IntegrityError("live OCR runtime digest does not match version.json")
-    for extra in extras:
+    for extra in legacy_extras(version):
         path = extra["path"]
         data = _public_get(_append_q(urljoin(site_url, quote(path, safe="/")), "t", nonce), origin, core.MAX_ARTIFACT_FILE_BYTES)
         actual = core.sha256_bytes(data)

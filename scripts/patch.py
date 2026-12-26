@@ -4,7 +4,7 @@
 Inputs are the untouched sync tree (raw/) and its upstream.json provenance. The input is never
 modified. The output is a complete site tree ready for static verification and the browser tests.
 Every textual hunk requires exactly one match; an upstream change fails loudly instead of silently
-producing a broken build. Only the files listed in ADAPTER_FILES_MODIFIED/ADDED change.
+producing a broken build. Record the changed paths in version.json.
 """
 
 from __future__ import annotations
@@ -112,19 +112,10 @@ INDEX_SCRIPTS_NEW = """<script type="module" src="./pwa.js"></script>
 NOTICE_OLD = """    <p class="fine">Google Drive is optional. If you connect it, files go straight between this browser and your own Drive. <a href="../privacy/" target="_blank" rel="noopener">Privacy policy</a></p>
 """
 
-NOTICE_NEW = """    <p class="fine">This is an unofficial self-hosted copy of Darkline. Google Drive is disabled. <a href="https://anoma.ly/darkline/privacy/" target="_blank" rel="noopener">Upstream privacy policy</a> · <a href="https://github.com/tortrixx/pdf-viewer/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Licences and MPL source</a></p>
+NOTICE_NEW = """    <p class="fine">This is an unofficial self-hosted copy of Darkline. Google Drive is disabled. OCR is unavailable. <a href="https://anoma.ly/darkline/privacy/" target="_blank" rel="noopener">Upstream privacy policy</a> · <a href="https://github.com/tortrixx/pdf-viewer/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Licences and MPL source</a></p>
 """
 
-# --- OCR runtime: never reach for Anomaly's model service; fail locally if models are absent. ----
-OCR_BASE_OLD = 'export const DEFAULT_MODEL_BASE = "https://anoma.ly/release/darkline/files/";\n'
-
-OCR_BASE_NEW = """// pdf-viewer: OCR models are not bundled with this mirror. Resolve them from a same-origin path
-// so an OCR request fails locally (404) rather than calling Anomaly's release service. A
-// self-hoster may place Apache-2.0 models under /models/<sha256>/<filename>.
-export const DEFAULT_MODEL_BASE = new URL("../models/", import.meta.url).href;
-"""
-
-ADAPTER_FILES_MODIFIED = ("pwa.js", "drive.js", "index.html", "sw.js", "ocr/ocr-storage.js")
+ADAPTER_FILES_MODIFIED = ("pwa.js", "drive.js", "index.html", "sw.js")
 ADAPTER_FILES_ADDED = ("remote-pdf.js", ".nojekyll", "version.json")
 EXPECTED_CHANGED_SERVED = frozenset({"pwa.js", "drive.js"})
 EXPECTED_ADDED_SERVED = frozenset({"remote-pdf.js"})
@@ -147,7 +138,7 @@ def _read_text(path: Path) -> str:
 def _validate_meta(meta: dict) -> None:
     required = {
         "origin", "build_id", "app_version", "index_sha256", "sw_sha256",
-        "manifest_sha256", "manifest_count", "extras", "extras_sha256",
+        "manifest_sha256", "manifest_count",
         "wasm_sha256", "wasm_path", "wasm_bytes",
     }
     missing = sorted(required - set(meta))
@@ -160,7 +151,7 @@ def _validate_meta(meta: dict) -> None:
 
 
 def validate_raw_tree(site: Path, meta: dict) -> dict:
-    """Verify that raw/ is exactly the upstream manifest + sw.js + on-demand OCR runtime."""
+    """Verify that raw/ is exactly the upstream manifest + sw.js."""
     _validate_meta(meta)
     site = Path(site)
     actual_files = set(core.all_site_files(site))
@@ -203,24 +194,6 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
         raise PatchError("raw tree is missing the content-addressed wasm")
     if wasm_file.stat().st_size != parsed["wasm_bytes"]:
         raise PatchError("raw wasm size does not match index.html wasm-bytes")
-    extras = meta["extras"]
-    if not isinstance(extras, list) or core.extras_digest(extras) != meta["extras_sha256"]:
-        raise PatchError("raw metadata extras digest is inconsistent")
-    expected_extra_paths: set[str] = set()
-    for extra in extras:
-        path = core.validate_site_path(extra.get("path", ""))
-        if not path.startswith("ocr/"):
-            raise PatchError(f"unexpected extra resource path: {path}")
-        p = site / path
-        if p.is_symlink() or not p.is_file():
-            raise PatchError(f"raw tree is missing extra resource {path}")
-        actual = core.sha256_file(p)
-        if actual != extra.get("sha256"):
-            raise PatchError(f"raw extra resource hash mismatch for {path}")
-        if path in expected_extra_paths:
-            raise PatchError("duplicate extra resource")
-        expected_extra_paths.add(path)
-        expected[path] = actual
     if actual_files != set(expected):
         unexpected = sorted(actual_files - set(expected))
         missing = sorted(set(expected) - actual_files)
@@ -228,7 +201,7 @@ def validate_raw_tree(site: Path, meta: dict) -> dict:
     return parsed
 
 
-def _apply_patches(site: Path, repo_root: Path) -> None:
+def _apply_patches(site: Path, repo_root: Path, snippet: str) -> None:
     # pwa.js: only append the launch method to the bridge object.
     pwa = _read_text(site / "pwa.js")
     pwa = replace_once(pwa, PWA_OLD, PWA_NEW, "pwa.js launched queue")
@@ -255,11 +228,10 @@ def _apply_patches(site: Path, repo_root: Path) -> None:
     index = replace_once(index, NOTICE_OLD, NOTICE_NEW, "index.html self-hosted notice")
     (site / "index.html").write_text(index, encoding="utf-8")
 
-    # OCR runtime: same-origin model base. This file is deliberately NOT in the SW precache; it is
-    # verified only by our local integrity list and recorded as adapted in version.json.
-    ocr_storage = _read_text(site / "ocr/ocr-storage.js")
-    ocr_storage = replace_once(ocr_storage, OCR_BASE_OLD, OCR_BASE_NEW, "ocr-storage.js model base")
-    (site / "ocr/ocr-storage.js").write_text(ocr_storage, encoding="utf-8")
+    # WASM imports this module directly. Use its existing caught loadFailed path.
+    binding = _read_text(site / snippet)
+    binding = replace_once(binding, core.OCR_IMPORT, core.OCR_DISABLED, "OCR dynamic import")
+    (site / snippet).write_text(binding, encoding="utf-8")
 
     # New files: the adapter itself, .nojekyll (GitHub Pages serves files verbatim) and later
     # version.json. The adapter is copied byte-for-byte from the repo; its fingerprint is in core.
@@ -288,7 +260,8 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
     temp = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=str(out.parent.resolve())))
     try:
         shutil.copytree(site_in, temp, dirs_exist_ok=True, symlinks=True)
-        _apply_patches(temp, repo_root)
+        snippet = core.ocr_snippet(e["path"] for e in old_entries)
+        _apply_patches(temp, repo_root, snippet)
 
         new_index_text = _read_text(temp / "index.html")
         page_pre = core.page_pre_version(new_index_text, old_build)
@@ -304,7 +277,7 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
             raise PatchError(f"adapted tree added unexpected served files: {added}")
         for path, old in old_by_path.items():
             new = new_by_path[path]
-            if path in EXPECTED_CHANGED_SERVED:
+            if path in EXPECTED_CHANGED_SERVED or path == snippet:
                 if new["sha256"] == old["sha256"]:
                     raise PatchError(f"expected {path} to change, but its hash is unchanged")
             elif new["sha256"] != old["sha256"]:
@@ -328,31 +301,10 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
         if check["build_id"] != new_build or check["entries"] != entries:
             raise PatchError("re-stamped build failed self-check")
 
-        # Integrity of the extra (non-precached) OCR files. ocr-storage.js is adapted; all five
-        # are recorded with source and actual hash, explicitly NOT certified by upstream sw.js.
-        final_extras: list[dict] = []
-        for old_extra in sorted(upstream_meta["extras"], key=lambda e: e["path"]):
-            path = core.validate_site_path(old_extra["path"])
-            actual = core.sha256_file(temp / path)
-            final_extras.append({
-                "path": path,
-                "source": old_extra["source"],
-                "sha256": actual,
-                "upstream_sha256": old_extra["sha256"],
-                "type": old_extra["type"],
-                "adapted": actual != old_extra["sha256"],
-                "upstream_manifest": False,
-            })
-        if "ocr/ocr-storage.js" not in {e["path"] for e in final_extras}:
-            raise PatchError("OCR storage file is missing from extras")
-        ocr_js = "\n".join(_read_text(temp / e["path"]) for e in final_extras if e["path"].endswith(".js"))
-        if "anoma.ly/release" in ocr_js:
-            raise PatchError("OCR runtime still references Anomaly's release service")
-
         adapter = core.adapter_info(repo_root)
         upstream_for_version = dict(upstream_meta)
         # Record the upstream precache manifest in version.json so static verification can
-        # independently re-prove that only pwa.js/drive.js changed and remote-pdf.js was added.
+        # independently re-prove that only the intended bindings changed and remote-pdf.js was added.
         upstream_for_version["precache"] = [
             {"path": e["path"], "sha256": e["sha256"], "type": e["type"]} for e in old_entries
         ]
@@ -365,9 +317,9 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
             "generated_at": generated_at or _now_utc(),
             "adapter": {
                 **adapter,
-                "modified": list(ADAPTER_FILES_MODIFIED),
+                "modified": [*ADAPTER_FILES_MODIFIED, snippet],
                 "added": list(ADAPTER_FILES_ADDED),
-                "notes": "Only the URL loader, Drive degradation, OCR model base and self-hosted notice are local changes; app.js, app.data and wasm are byte-identical to upstream.",
+                "notes": "Only the URL loader, Drive degradation, OCR loading guard and self-hosted notice are local changes; app.js, app.data and wasm are byte-identical to upstream.",
             },
             "upstream": upstream_for_version,
             "integrity": {
@@ -375,8 +327,6 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
                 "sw_sha256": core.sha256_bytes(worker_text.encode("utf-8")),
                 "manifest_sha256": core.manifest_digest(entries),
                 "manifest_count": len(entries),
-                "extras_sha256": core.extras_digest(final_extras),
-                "extras": final_extras,
                 "artifact_digest": core.artifact_digest(temp),
             },
         }

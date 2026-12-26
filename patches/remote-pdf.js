@@ -144,7 +144,48 @@ function hasPdfHeader(bytes) {
   return false;
 }
 
-async function readLimited(body) {
+// Fetch can write directly into the final buffer for an uncompressed response.
+// Each BYOB read transfers ownership, so take the buffer back from the returned view.
+async function readSized(reader, length) {
+  let bytes = new Uint8Array(Math.min(length, PDF_HEADER_WINDOW));
+  let offset = 0;
+  try {
+    while (offset < length) {
+      const { value, done } = await reader.read(bytes.subarray(offset));
+      if (done) throw new PdfLoadError("network", "The PDF download was incomplete.");
+      bytes = new Uint8Array(value.buffer);
+      offset += value.byteLength;
+      if (offset === PDF_HEADER_WINDOW) {
+        if (!hasPdfHeader(bytes)) {
+          throw new PdfLoadError("not-pdf", "The server response is not a PDF document.");
+        }
+        if (length > offset) {
+          const header = bytes;
+          bytes = new Uint8Array(length);
+          bytes.set(header);
+        }
+      }
+    }
+    // Confirm EOF even when the declared length has been reached.
+    if (!(await reader.read(new Uint8Array(1))).done) {
+      throw new PdfLoadError("network", "The PDF size changed during download.");
+    }
+    return bytes;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readLimited(body, length) {
+  if (length) {
+    let sized;
+    try {
+      sized = body.getReader({ mode: "byob" });
+    } catch {
+      // Some browsers expose only a default reader for fetch responses.
+    }
+    if (sized) return readSized(sized, length);
+  }
   const reader = body.getReader();
   const chunks = [];
   const head = new Uint8Array(PDF_HEADER_WINDOW);
@@ -239,8 +280,9 @@ async function fetchPdf(target) {
       );
     }
     const lengthHeader = response.headers.get("content-length");
+    let declared = 0;
     if (lengthHeader !== null && /^\d+$/.test(lengthHeader.trim())) {
-      const declared = Number(lengthHeader.trim());
+      declared = Number(lengthHeader.trim());
       if (declared > MAX_FILE_BYTES) {
         throw new PdfLoadError(
           "too-large",
@@ -252,7 +294,7 @@ async function fetchPdf(target) {
     if (!response.body?.getReader) {
       throw new PdfLoadError("network", "This browser cannot stream the PDF download.");
     }
-    const bytes = await readLimited(response.body);
+    const bytes = await readLimited(response.body, response.headers.has("content-encoding") ? 0 : declared);
     if (bytes.byteLength === 0) {
       throw new PdfLoadError("not-pdf", "The server returned an empty file.");
     }

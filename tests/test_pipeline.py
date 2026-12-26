@@ -79,22 +79,6 @@ class UpdateDecisionTests(FixtureCase):
         self.assertTrue(decision["changed"])
         self.assertIn("upstream build_id", decision["reason"])
 
-    def test_ocr_runtime_only_change_is_detected_even_if_app_build_id_is_same(self) -> None:
-        # OCR is deliberately outside the upstream precache/build-ID rule. Its own hash must still
-        # trigger a rebuild so a changed runtime never rides silently on the old deployment.
-        tree, meta = support.make_upstream()
-        _, _, _, site, _, _ = self.build_site()
-        changed = dict(tree)
-        changed["ocr/ocr-bridge.js"] = b"// a changed on-demand runtime\n"
-        meta2 = json.loads(json.dumps(meta))
-        for extra in meta2["extras"]:
-            if extra["path"] == "ocr/ocr-bridge.js":
-                extra["sha256"] = core.sha256_bytes(changed["ocr/ocr-bridge.js"])
-        meta2["extras_sha256"] = core.extras_digest(meta2["extras"])
-        decision = sync.evaluate_update(support.snapshot_from(changed, meta2), support.make_deployed(site), core.adapter_info(ROOT))
-        self.assertTrue(decision["changed"])
-        self.assertIn("on-demand OCR runtime digest", decision["reason"])
-
     def test_broken_deployed_record_never_skips(self) -> None:
         snapshot = support.snapshot_from(*support.make_upstream())
         for deployed in ({"ok": False, "reason": "404"}, {"ok": True, "build_id": "x"}):
@@ -119,7 +103,7 @@ class UpdateDecisionTests(FixtureCase):
         self.assertEqual(res["asset"], good)
         with mock.patch.object(sync, "_github_get", return_value={"assets": [{"name": good, "state": "starter", "size": 0}]}):
             self.assertFalse(sync.find_verified_archive(version["build_id"], "a" * 64)["verified"])
-        # An archive for a different OCR revision (same build ID, different tree digest) is not proof.
+        # An archive for a different revision (same build ID, different tree digest) is not proof.
         with mock.patch.object(sync, "_github_get", side_effect=fake_get):
             res = sync.find_verified_archive(version["build_id"], "b" * 64, repo="tortrixx/pdf-viewer")
         self.assertFalse(res["verified"])
@@ -211,7 +195,7 @@ class SyncTests(FixtureCase):
         response = io.BytesIO(b"abc")
         response.headers = {"Content-Length": "9"}
         with self.assertRaisesRegex(sync.SyncError, "received 3 bytes, expected 9"):
-            sync._read_limited(response, 16, "ocr.js")
+            sync._read_limited(response, 16, "app.js")
 
     def test_unreviewed_spell_module_blocks_snapshot(self) -> None:
         tree, _ = support.make_upstream()
@@ -299,13 +283,7 @@ class SyncTests(FixtureCase):
         tree, meta = support.make_upstream()
         parsed = core.parse_sw(tree["sw.js"].decode())
         manifest_total = len(tree["index.html"]) + sum(len(tree[e["path"]]) for e in parsed["entries"][1:])
-        extras_total = sum(len(tree[p]) for p in core.EXTRA_RESOURCES)
-        # Two budgets: the manifest fits but sw.js pushes the tree over; then the manifest + sw.js
-        # fit but the OCR extras push it over. Both must fail without publishing anything.
-        for label, budget in (
-            ("sw.js", manifest_total + len(tree["sw.js"]) - 1),
-            ("ocr extras", manifest_total + len(tree["sw.js"]) + extras_total - 1),
-        ):
+        for label, budget in (("manifest", manifest_total - 1), ("sw.js", manifest_total + len(tree["sw.js"]) - 1)):
             with self.subTest(boundary=label):
                 out = self.td / f"out-{label.replace(' ', '-')}"
                 meta_path = self.td / f"meta-{label.replace(' ', '-')}.json"
@@ -368,9 +346,10 @@ class PatchTests(FixtureCase):
         self.assertIn("launch(name, bytes) {", pwa)
         self.assertIn("launchQueue", pwa)
         self.assertIn('src="./remote-pdf.js"', (site / "index.html").read_text())
-        self.assertNotIn("anoma.ly/release", (site / "ocr/ocr-storage.js").read_text())
-        self.assertIn("new URL(\"../models/\", import.meta.url)", (site / "ocr/ocr-storage.js").read_text())
-        # The input raw tree was not modified.
+        self.assertFalse((site / "ocr").exists())
+        self.assertNotIn("extras", version["integrity"])
+        self.assertNotIn("extras_sha256", version["upstream"])
+        self.assertIn(core.ocr_snippet(tree), version["adapter"]["modified"])
         self.assertEqual((raw / "pwa.js").read_bytes(), tree["pwa.js"])
         self.assertEqual((raw / "index.html").read_bytes(), tree["index.html"])
 
@@ -419,15 +398,11 @@ class PatchTests(FixtureCase):
             patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
         self.assertIn("google-client-id", str(caught.exception))
 
-    def test_duplicate_extra_resource_is_refused(self) -> None:
-        tree, meta = support.make_upstream()
-        raw = self.td / "raw"
-        support.write_tree(tree, raw)
-        meta["extras"].append(dict(meta["extras"][0]))
-        meta["extras_sha256"] = core.extras_digest(meta["extras"])
-        with self.assertRaises(patch.PatchError) as caught:
-            patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
-        self.assertIn("duplicate extra resource", str(caught.exception))
+    def test_changed_ocr_import_stops_patch(self) -> None:
+        tree, meta = support.make_upstream(break_ocr=True)
+        support.write_tree(tree, self.td / "raw")
+        with self.assertRaisesRegex(patch.PatchError, "OCR dynamic import"):
+            patch.apply_adaptation(self.td / "raw", meta, self.td / "out", ROOT)
         self.assertFalse((self.td / "out").exists())
 
     def test_static_verify_detects_post_build_tampering(self) -> None:
@@ -564,7 +539,7 @@ class LocalHttpWebsiteTests(FixtureCase):
         self.assertEqual(live["artifact_digest"], digest)
         self.assertEqual(
             live["files_verified"],
-            len(core.parse_sw((site / "sw.js").read_text())["entries"]) + len(core.EXTRA_RESOURCES) + 2,
+            len(core.parse_sw((site / "sw.js").read_text())["entries"]) + 2,
         )
         # A post-build corrupted precached file is caught by full live verification. (The cheap
         # fetch_deployed record check cannot see it, which is why the archive marker gates skips.)
@@ -573,47 +548,7 @@ class LocalHttpWebsiteTests(FixtureCase):
             verify.verify_live_once(base, version["build_id"], digest)
         self.assertTrue(sync.fetch_deployed(base)["ok"])
 
-    def test_live_verify_rejects_same_build_with_changed_ocr_runtime(self) -> None:
-        _, _, version, site, _, _ = self.build_site()
-        build_id = version["build_id"]
-        old_digest = version["integrity"]["artifact_digest"]
-        base = self.serve(site)
-
-        # Changing only the non-precached OCR runtime leaves the SW/build ID unchanged, so the
-        # candidate digest is the only identity that distinguishes the old and new live trees.
-        bridge = site / "ocr/ocr-bridge.js"
-        bridge.write_bytes(b"// changed non-precached OCR runtime\n")
-        with self.assertRaises(core.IntegrityError) as caught:
-            verify.verify_live_once(base, build_id, old_digest)
-        self.assertIn("OCR runtime hash mismatch", str(caught.exception))
-
-        # Re-stamp the mutated tree properly (the same thing a new candidate build would do).
-        new_sha = core.sha256_bytes(bridge.read_bytes())
-        for extra in version["integrity"]["extras"]:
-            if extra["path"] == "ocr/ocr-bridge.js":
-                extra["sha256"] = extra["upstream_sha256"] = new_sha
-        version["integrity"]["extras_sha256"] = core.extras_digest(version["integrity"]["extras"])
-        for extra in version["upstream"]["extras"]:
-            if extra["path"] == "ocr/ocr-bridge.js":
-                extra["sha256"] = new_sha
-        version["upstream"]["extras_sha256"] = core.extras_digest(version["upstream"]["extras"])
-        version["integrity"]["artifact_digest"] = core.artifact_digest(site)
-        new_digest = version["integrity"]["artifact_digest"]
-        self.assertEqual(version["build_id"], build_id)
-        self.assertNotEqual(new_digest, old_digest)
-        (site / "version.json").write_text(
-            json.dumps(version, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        self.assertTrue(verify.verify_static(site, ROOT)["ok"])
-
-        # The old candidate's digest must not accept the new same-build live tree; the new
-        # candidate digest must.
-        with self.assertRaises(core.IntegrityError) as caught:
-            verify.verify_live_once(base, build_id, old_digest)
-        self.assertIn("expected candidate digest", str(caught.exception))
-        self.assertEqual(verify.verify_live_once(base, build_id, new_digest)["artifact_digest"], new_digest)
-
-    def test_live_verify_recomputes_tree_digest_and_requires_full_ocr_runtime(self) -> None:
+    def test_live_verify_recomputes_tree_digest(self) -> None:
         _, _, version, site, _, _ = self.build_site()
         build_id = version["build_id"]
         digest = version["integrity"]["artifact_digest"]
@@ -636,18 +571,8 @@ class LocalHttpWebsiteTests(FixtureCase):
         self.assertIn("live fetched tree digest", str(caught.exception))
         (site / ".nojekyll").write_bytes(b"")
 
-        # A live record that silently drops the on-demand OCR files (and self-consistently
-        # hashes the reduced tree) must not pass as the complete artifact.
-        for rel in core.EXTRA_RESOURCES:
-            (site / rel).unlink()
-        missing = json.loads(json.dumps(version))
-        missing["integrity"]["extras"] = []
-        missing["integrity"]["extras_sha256"] = core.extras_digest([])
-        missing["integrity"]["artifact_digest"] = core.artifact_digest(site)
-        (site / "version.json").write_text(json.dumps(missing, indent=2) + "\n", encoding="utf-8")
-        with self.assertRaises(core.IntegrityError) as caught:
-            verify.verify_live_once(base, build_id, missing["integrity"]["artifact_digest"])
-        self.assertIn("expected OCR runtime files", str(caught.exception))
+        with self.assertRaisesRegex(core.IntegrityError, "expected candidate digest"):
+            verify.verify_live_once(base, build_id, "0" * 64)
 
 
 class WorkflowGuardrailTests(unittest.TestCase):

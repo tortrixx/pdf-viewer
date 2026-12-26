@@ -40,6 +40,7 @@ A changed spell module requires review of the corresponding MPL source.
 
 Set the Actions repository variable `AUTO_UPDATE=false` to pause scheduled updates.
 To restore a build, run **Sync and deploy PDF Viewer** on main with its `rollback_to` build ID.
+Restoring an adapter 1 build also restores its original OCR runtime without models.
 Keep updates paused to stay on that build. Manual runs still work.
 
 A failed live check may leave the new build online. Recovery is manual. Use `force=true`
@@ -61,11 +62,13 @@ Local checks and the full runbook are in [AGENTS.md](AGENTS.md).
 
 ## Known limitations
 
-- OCR inference is unavailable: the five runtime files are mirrored, but models are not. The
-  adapted runtime looks under same-origin `models/` and fails locally (no Anomaly request).
+- Scanned pages remain readable as images. OCR controls may still appear, but the mirror
+  omits the recognition runtime and models. Search and selection require embedded text.
 - Google Drive is disabled on this origin. The adapter blocks use of Anomaly’s OAuth client.
-- Only the desktop view registers a Service Worker. Mobile reading and `?file=` work
-  without one.
+- Desktop installs the upstream offline cache, including signing and plugin files.
+  Mobile uses the browser’s HTTP cache. Large app files may download again on repeat visits.
+- The viewer receives a complete PDF before opening it. Large documents can still require
+  substantial memory for decoding and rendering.
 - Browser tests use Chromium (desktop and touch mobile emulation). Firefox, Safari, plugins,
   signing, OCR/editing workflows and PWA install/file handling are not end-to-end tested.
 - GitHub Pages supplies no custom headers (upstream CSP/cache are not replicated), and scheduled
