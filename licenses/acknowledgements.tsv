@@ -1,6 +1,7 @@
 # Third-party crates credited by the upstream Darkline web build (reader-desktop)
-# Extracted from the acknowledgements TSV embedded in app.data (build 1.6.0+ef2f808b8ca7).
+# Extracted from the acknowledgements TSV embedded in app.data (build 1.7.4+1eba8ac4b530).
 # Columns: crate<TAB>version<TAB>SPDX license expression. Duplicates and cargo-tree (*) markers collapsed.
+ab_glyph_rasterizer	0.1.10	Apache-2.0
 adler2	2.0.1	0BSD OR MIT OR Apache-2.0
 aead	0.6.1	MIT OR Apache-2.0
 aes	0.9.4	MIT OR Apache-2.0
@@ -230,7 +231,6 @@ rune-paint	0.0.1	MIT
 rune-present	0.0.1	MIT
 rune-render-core	0.0.1	MIT
 rune-render-fx	0.0.1	MIT
-rune-rune_ab_glyph_rasterizer	0.1.10	Apache-2.0
 rune-runtime	0.0.1	MIT
 rune-runtime-a11y	0.0.1	MIT
 rune-runtime-paint	0.0.1	MIT

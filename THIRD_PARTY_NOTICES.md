@@ -114,10 +114,8 @@ available in the same way.
 
 The upstream app embeds an acknowledgements list generated from its pinned `Cargo.lock`; the
 same list is displayed in the upstream About → Acknowledgements screen and is preserved in
-`app.data`. A machine-readable copy extracted from this build is at
-[`licenses/acknowledgements.tsv`](licenses/acknowledgements.tsv): **355 unique crate/version
-pairs**, each with its SPDX expression. The raw entries (including cargo-tree repeats) are 492
-lines; duplicates were collapsed.
+`app.data`. After removing duplicate entries, [`licenses/acknowledgements.tsv`](licenses/acknowledgements.tsv)
+lists **355 unique crate/version pairs** with their SPDX expressions.
 
 The 355 crates are overwhelmingly MIT/Apache-2.0 variants. Canonical texts for the other
 families that appear in this build are included:
