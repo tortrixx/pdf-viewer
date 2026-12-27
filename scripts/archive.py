@@ -148,9 +148,6 @@ def restore(release_dir: Path, build_id: str, out: Path) -> dict:
             raise IntegrityError("archive version.json build_id does not match the requested build")
         if (version.get("integrity") or {}).get("artifact_digest") != expected_digest:
             raise IntegrityError("archive version.json artifact_digest does not match the filename")
-        actual_digest = core.artifact_digest(temp)
-        if actual_digest != expected_digest:
-            raise IntegrityError("restored tree digest does not match the filename/version.json")
         check = static_verify.verify_static(temp)
         if check["build_id"] != build_id or check["artifact_digest"] != expected_digest:
             raise IntegrityError("restored tree failed static verification")

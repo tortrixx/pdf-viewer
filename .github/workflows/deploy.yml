@@ -83,8 +83,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          STAGE="$RUNNER_TEMP/stage"
-          mkdir -p "$STAGE"
           if [ -n "$ROLLBACK_TO" ]; then
             if [[ ! "$ROLLBACK_TO" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*[+][0-9a-f]{12}$ ]]; then
               echo "rollback_to is not a valid build ID" >&2
@@ -115,18 +113,11 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          args=(--site-url "$SITE_URL" --plan-out "$STAGE/plan.json" --github-output "$GITHUB_OUTPUT")
+          args=(--site-url "$SITE_URL" --github-output "$GITHUB_OUTPUT")
           if [ "$FORCE" = "true" ]; then
             args+=(--force)
           fi
           .venv/bin/python scripts/sync.py check "${args[@]}"
-          changed=$(grep '^changed=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
-          if [ "$changed" = "true" ]; then
-            echo "mode=sync" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=skip" >> "$GITHUB_OUTPUT"
-            echo "skip_kind=unchanged" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Install Playwright Chromium (only when building/testing)
         if: steps.plan.outputs.mode != 'skip'
@@ -141,7 +132,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           STAGE="$RUNNER_TEMP/stage"
-          .venv/bin/python scripts/sync.py sync --out "$STAGE/upstream" --meta "$STAGE/upstream.json" | tee "$STAGE/sync-result.json"
+          .venv/bin/python scripts/sync.py sync --out "$STAGE/upstream" --meta "$STAGE/upstream.json"
 
       - name: Restore verified rollback archive
         if: steps.plan.outputs.mode == 'rollback'
@@ -160,7 +151,7 @@ jobs:
         if: steps.plan.outputs.mode == 'sync'
         run: |
           STAGE="$RUNNER_TEMP/stage"
-          .venv/bin/python scripts/patch.py --site "$STAGE/upstream" --upstream-meta "$STAGE/upstream.json" --out "$STAGE/site" --repo-root . | tee "$STAGE/patch-result.json"
+          .venv/bin/python scripts/patch.py --site "$STAGE/upstream" --upstream-meta "$STAGE/upstream.json" --out "$STAGE/site" --repo-root .
 
       - name: Static integrity verification
         if: steps.plan.outputs.mode != 'skip'

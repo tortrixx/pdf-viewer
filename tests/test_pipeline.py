@@ -444,15 +444,17 @@ class ArchiveTests(FixtureCase):
     def test_tampered_archive_content_is_rejected(self) -> None:
         _, _, version, site, _, _ = self.build_site()
         members = {rel: (site / rel).read_bytes() for rel in core.all_site_files(site)}
-        members["app.data"] += b"tampered"
         digest = version["integrity"]["artifact_digest"]
         bad = self.td / f"release-bad/pdf-viewer-{version['build_id']}-{digest}.tar.gz"
         bad.parent.mkdir(parents=True)
-        bad.write_bytes(_tar_gz(bad.name, members))
-        with self.assertRaises(core.IntegrityError) as caught:
-            archive.restore(bad.parent, version["build_id"], self.td / "restored")
-        self.assertIn("digest", str(caught.exception))
-        self.assertFalse((self.td / "restored").exists())
+        # Only the full artifact digest covers .nojekyll, which is outside the precache.
+        for path, error in (("app.data", "app.data differs from upstream"), (".nojekyll", "artifact_digest")):
+            with self.subTest(path=path):
+                bad.write_bytes(_tar_gz(bad.name, members | {path: members[path] + b"tampered"}))
+                with self.assertRaises(core.IntegrityError) as caught:
+                    archive.restore(bad.parent, version["build_id"], self.td / "restored")
+                self.assertIn(error, str(caught.exception))
+                self.assertFalse((self.td / "restored").exists())
 
     def test_archive_path_traversal_is_rejected(self) -> None:
         _, _, version, site, _, _ = self.build_site()

@@ -606,7 +606,6 @@ def test_native_ui_local_open(r: Runner, browser) -> None:
     chooser.value.set_files(str(r.local_path("local-open.pdf")))
     expected = "local-open.pdf"
     r.wait_ar(page, lambda s: expected in s and ("1 / 2" in s or "Page 1 of 2" in s), label="local PDF open")
-    page.wait_for_timeout(800)
     count, shot = r.screenshot_and_count(page, "desktop-local-open.png", r.pdfs[expected].color)
     r.record("native local file open renders", f"local-open.pdf, {count} matching page pixels; screenshot={shot}")
     r.check("no page errors", not r.page_errors, "; ".join(r.page_errors))
@@ -675,7 +674,6 @@ def open_and_verify_desktop(
     page.goto(url, wait_until="load", timeout=60_000)
     snap = r.wait_ar(page, lambda s: name in s and ("1 / 2" in s or "Page 1 of 2" in s), timeout=40, label=label)
     r.check(f"{label}: no error overlay", "Couldn't open this PDF" not in r.shadow_text(page), r.shadow_text(page)[-300:])
-    page.wait_for_timeout(900)
     count, shot = r.screenshot_and_count(page, artifact or f"desktop-{label}.png", color or r.pdfs[name].color)
     # The loading pill must be gone after the file reaches the native queue.
     host_state = page.evaluate(
@@ -695,7 +693,6 @@ def test_auto_load_desktop(r: Runner, browser) -> None:
     r.state.reset()
     page.goto(url, wait_until="load", timeout=60_000)
     r.wait_ar(page, lambda s: "test.pdf" in s and "1 / 2" in s, timeout=40, label="relative auto-load")
-    page.wait_for_timeout(900)
     count, shot = r.screenshot_and_count(page, "desktop-auto-test.png", r.pdfs["test.pdf"].color)
     r.check("auto-load: exactly one PDF request", r.state.count_pdf("/slides/test.pdf") == 1, str(r.state.pdf_gets))
     r.check("auto-load: no error overlay", "Couldn't open this PDF" not in r.shadow_text(page))
@@ -772,7 +769,6 @@ def test_auto_load_desktop(r: Runner, browser) -> None:
     finally:
         r.state.release_slow_pdf.set()
     r.wait_ar(page, lambda s: "slow.pdf" in s and "1 / 2" in s, timeout=30, label="slow PDF after listener")
-    page.wait_for_timeout(800)
     count, shot = r.screenshot_and_count(page, "desktop-auto-slow-race.png", r.pdfs["slow.pdf"].color)
     r.check("slow PDF: error overlay absent", "Couldn't open this PDF" not in r.shadow_text(page))
     r.record("slow fetch racing listener still opens the PDF", f"home visible before file; {count} pixels; screenshot={shot}")
@@ -872,7 +868,6 @@ def test_mobile(r: Runner, browser) -> None:
     snap = r.wait_ar(page, lambda s: name in s and ("Page 1 of 2" in s or "1 / 2" in s), timeout=45, label="mobile auto-load")
     r.check("mobile view selected", "Reading mode" in snap or "Back" in snap, snap[:600])
     r.check("mobile: no error overlay", "Couldn't open this PDF" not in r.shadow_text(page))
-    page.wait_for_timeout(1000)
     count, shot = r.screenshot_and_count(page, "mobile-auto-unicode.png", r.pdfs[name].color, threshold=5000)
     r.check("mobile: exactly one PDF request", r.state.count_pdf(f"/slides/{name}") == 1, str(r.state.pdf_gets))
     r.record("mobile (390x844 touch, ?view=mobile) ?file= auto-load + real render", f"中文 报告.pdf; {count} matching pixels; screenshot={shot}")

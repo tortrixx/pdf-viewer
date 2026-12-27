@@ -640,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
                 core.write_json(args.plan_out, plan)
             if args.github_output:
                 _write_github_output(str(args.github_output), {
+                    "mode": "sync" if plan["changed"] else "skip",
+                    "skip_kind": "" if plan["changed"] else "unchanged",
                     "changed": "true" if plan["changed"] else "false",
                     "reason": plan["reason"],
                     "upstream_build": plan["upstream"]["build_id"],
