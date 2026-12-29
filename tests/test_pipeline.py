@@ -379,7 +379,17 @@ class PatchTests(FixtureCase):
         support.write_tree(tree, raw)
         with self.assertRaises(patch.PatchError) as caught:
             patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
-        self.assertIn("drive.js prepare", str(caught.exception))
+        self.assertIn("drive.js export function prepare(hint)", str(caught.exception))
+
+    def test_unrelated_upstream_edits_preserve_adapter(self) -> None:
+        drive = support.DRIVE_JS.replace("192833156404", "111111111111").replace(
+            "  const ask", "  // Updated sign-in notes\n  const ask")
+        with mock.patch.object(support, "PWA_JS", support.PWA_JS.replace("The files", "Files")), \
+             mock.patch.object(support, "DRIVE_JS", drive), \
+             mock.patch.object(support, "INDEX_HTML", support.INDEX_HTML.replace(patch.BOOT_SCRIPT, "\n" + patch.BOOT_SCRIPT)):
+            _, _, _, site, _, _ = self.build_site()
+        self.assertTrue(verify.verify_static(site, ROOT)["ok"])
+        self.assertIn("111111111111", (site / "drive.js").read_text())
 
     def test_directory_links_rejected_before_copy_and_deploy(self) -> None:
         _, meta, _, site, raw, _ = self.build_site()

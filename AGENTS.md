@@ -51,7 +51,9 @@ overview; this file records the rules that keep the mirror small, reproducible a
 
 Every textual hunk is an exact literal replacement and must match **exactly once**; a changed
 anchor raises `PatchError` and produces no output. Never replace this with fuzzy matching,
-regex over bundled JS, or a silent fallback. When upstream changes an anchor:
+regex over bundled JS, or a silent fallback. Anchor insertions to the required queue property,
+function signatures and module tags. Keep unrelated comments, OAuth ID values and function
+bodies out of those anchors. When upstream changes an anchor:
 
 1. Read the new upstream source at the matching production commit and understand the change.
 2. Update the anchor and the corresponding fixture in `tests/support.py` (the fixture uses the
