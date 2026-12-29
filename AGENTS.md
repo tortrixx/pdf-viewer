@@ -141,6 +141,10 @@ Anchors and intended edits:
   weekly updates. The `rollback_to` branch is evaluated first, and `workflow_dispatch` is never
   paused, so manual update and rollback remain available. The paused skip summary is distinct from
   the unchanged-site summary and must not claim the live archive was verified.
+- **Keepalive:** only the independent scheduled `keepalive` job gets `actions: write`.
+  It uses the built-in token without checkout to [enable deploy.yml](https://docs.github.com/en/rest/actions/workflows#enable-a-workflow)
+  even when updates are paused or unchanged. GitHub does not guarantee an inactivity timer
+  reset. A failed request fails the run but does not block deployment or archiving.
 - **Concurrency:** the top-level `pdf-viewer-pages` group with `cancel-in-progress: false`
   serializes all runs of this workflow, so manual and scheduled runs (including rollback restore
   and archive pruning) never overlap. A running run is not cancelled; a newer pending run may

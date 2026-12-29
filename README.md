@@ -43,6 +43,11 @@ To restore a build, run **Sync and deploy PDF Viewer** on main with its `rollbac
 Restoring an adapter 1 build also restores its original OCR runtime without models.
 Keep updates paused to stay on that build. Manual runs still work.
 
+GitHub can [disable scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
+after 60 days of repository inactivity. Each weekly run requests re-enablement without
+creating a commit, even while updates are paused. This is best effort. If scheduling stops
+due to inactivity, open **Actions → Sync and deploy PDF Viewer → Enable workflow**.
+
 A failed live check may leave the new build online. Recovery is manual. Use `force=true`
 to rerun synchronization or retry archive cleanup. See the [recovery guide](AGENTS.md#failure-handling-and-recovery).
 
@@ -71,8 +76,7 @@ Local checks and the full runbook are in [AGENTS.md](AGENTS.md).
   substantial memory for decoding and rendering.
 - Browser tests use Chromium (desktop and touch mobile emulation). Firefox, Safari, plugins,
   signing, OCR/editing workflows and PWA install/file handling are not end-to-end tested.
-- GitHub Pages supplies no custom headers (upstream CSP/cache are not replicated), and scheduled
-  workflows may be disabled after prolonged inactivity.
+- GitHub Pages supplies no custom headers (upstream CSP/cache are not replicated).
 - Prebuilt-WASM licensing gaps are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Upstream and licences

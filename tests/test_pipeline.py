@@ -589,6 +589,17 @@ class WorkflowGuardrailTests(unittest.TestCase):
         self.assertNotIn("on:\n  push:", self.text)
         self.assertIn("permissions: {}", self.text)
 
+    def test_keepalive_is_schedule_only_and_independent(self) -> None:
+        job = self.text.split("  keepalive:", 1)[1].split("  build-and-test:", 1)[0]
+        self.assertIn("if: github.event_name == 'schedule' && github.repository == 'tortrixx/pdf-viewer' "
+                      "&& github.ref == 'refs/heads/main'", job)
+        self.assertIn("permissions:\n      actions: write\n    steps:", job)
+        self.assertEqual(self.text.count("actions: write"), 1)
+        self.assertNotIn("uses:", job)
+        self.assertNotIn("AUTO_UPDATE", job)
+        self.assertNotIn("needs: keepalive", self.text)
+        self.assertIn('gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/enable"', job)
+
     def test_no_rust_or_paid_runner(self) -> None:
         lower = self.text.lower()
         for forbidden in ("cargo", "rustup", "wasm-bindgen", "wasm-opt", "blacksmith", "larger runner", "larger-runner"):
@@ -624,7 +635,7 @@ class WorkflowGuardrailTests(unittest.TestCase):
         self.assertNotIn("contents: write", deploy_block)
         self.assertIn("contents: write", archive_block)
         self.assertNotIn("pages: write", archive_block)
-        # No auto-commit/loop and no state write before deployment.
+        # No auto-commit or push loop.
         self.assertNotIn("git push", self.text)
         self.assertNotIn("git commit", self.text)
 
