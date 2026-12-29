@@ -413,7 +413,7 @@ jobs:
           name: pdf-viewer-site
           path: ${{ runner.temp }}/site
 
-      - name: Pack, upload and prune rollback archives (keep newest 3 builds)
+      - name: Pack, upload and prune rollback archives (keep 3 distinct builds)
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ needs.build-and-test.outputs.build_id }}
@@ -435,7 +435,7 @@ jobs:
           if ! assets=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets); then
             gh release create "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Verified PDF Viewer build archives" \
-              --notes "Rollback archives for $SITE_URL. Assets are complete verified site trees packed by scripts/archive.py. The newest 3 builds are kept. Restore with the workflow_dispatch rollback_to input." >/dev/null
+              --notes "Rollback archives for $SITE_URL. Keep the last synced build and the two most recently uploaded other builds. Restore with the workflow_dispatch rollback_to input." >/dev/null
             assets='{"assets":[]}'
           fi
           # --clobber deletes before uploading. Never replace a usable rollback asset.
@@ -448,8 +448,7 @@ jobs:
           elif [ -z "$existing" ]; then
             gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY"
           fi
-          # Bound retention to newest 3 archive assets. Also remove older archives of the same build
-          # ID. Keep one archive per build.
+          # Keep this sync's archive even when reusing an older upload.
           view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets | map(select(.state == "uploaded" and .size > 0 and .size <= 314572800)) | sort_by(.createdAt) | reverse | .[].name')
           grep -Fxq "$ARCHIVE_NAME" <<< "$view" || { echo "uploaded archive not found" >&2; exit 1; }
@@ -465,14 +464,14 @@ jobs:
               gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
             fi
           done <<< "$view"
-          echo "Rollback archive recorded: $ARCHIVE_NAME (retention: newest 3 builds)"
+          echo "Rollback archive recorded: $ARCHIVE_NAME"
           {
             echo ""
             echo "## Rollback archive recorded"
             echo ""
             echo "- Asset: \`$ARCHIVE_NAME\` in release \`$ARCHIVE_RELEASE\`"
             echo "- Build ID: \`$BUILD_ID\`; artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
-            echo "- Retention: newest 3 builds; one archive per build ID."
+            echo "- Retention: this build and the two most recently uploaded other builds, one archive per ID."
             echo "- Restore: run this workflow with \`rollback_to\` set to the build ID; the archived tree is restored and tested before deployment, then live-verified. A failure is not an automatic rollback."
           } >> "$GITHUB_STEP_SUMMARY"
 

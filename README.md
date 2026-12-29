@@ -34,8 +34,9 @@ https://tortrixx.github.io/pdf-viewer/?file=https%3A%2F%2Ftortrixx.github.io%2Fs
 
 [Actions](https://github.com/tortrixx/pdf-viewer/actions/workflows/deploy.yml) checks for
 updates on Mondays at 09:00 Beijing time and on manual dispatch. Changed builds pass offline,
-static and Chromium checks before publication. Live verification precedes archiving the
-[current build and two previous builds](https://github.com/tortrixx/pdf-viewer/releases/tag/builds).
+static and Chromium checks before publication. After live verification, the
+[rollback archives](https://github.com/tortrixx/pdf-viewer/releases/tag/builds) keep the
+last synced build and the two most recently uploaded other builds. Rollback leaves them unchanged.
 Repeat deployments reuse a matching rollback archive. If GitHub cannot confirm the
 archive status during an unchanged check, the check fails before deployment.
 A changed spell module requires review of the corresponding MPL source.

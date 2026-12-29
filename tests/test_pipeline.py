@@ -667,7 +667,8 @@ class WorkflowGuardrailTests(unittest.TestCase):
         self.assertIn("scripts/archive.py restore", self.text)
         self.assertIn("scripts/archive.py pack", self.text)
         self.assertIn("delete-asset", self.text)
-        self.assertIn("newest 3", self.text)
+        self.assertIn('kept=("$BUILD_ID")', self.text)
+        self.assertIn('${#kept[@]} -lt 3', self.text)
         self.assertIn("--wait-seconds 300", self.text)
 
     def test_hidden_files_survive_artifact_transfer(self) -> None:
