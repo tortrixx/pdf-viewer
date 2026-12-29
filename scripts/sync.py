@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import core
+from archive import MAX_ARCHIVE_BYTES
 from core import IntegrityError
 
 USER_AGENT = "pdf-viewer-sync/1 (+https://github.com/tortrixx/pdf-viewer)"
@@ -541,13 +542,16 @@ def find_verified_archive(build_id: str, artifact_digest: str, *, repo: str | No
     try:
         release = _github_get(f"/repos/{repo}/releases/tags/{core.ARCHIVE_RELEASE}")
     except urllib.error.HTTPError as exc:
-        return {"verified": False, "reason": f"archive release lookup failed: HTTP {exc.code}"}
-    except Exception as exc:
-        return {"verified": False, "reason": f"archive release lookup failed: {str(exc)[:160]}"}
-    assets = release.get("assets", []) if isinstance(release, dict) else []
-    if isinstance(assets, list) and any(
+        if exc.code == 404:
+            return {"verified": False, "reason": "archive release not found"}
+        raise SyncError(f"archive release lookup failed: HTTP {exc.code}") from exc
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SyncError(f"archive release lookup failed: {exc}") from exc
+    if not isinstance(release, dict) or not isinstance(release.get("assets"), list):
+        raise SyncError("archive release lookup returned no asset list")
+    if any(
         isinstance(a, dict) and a.get("name") == expected and a.get("state") == "uploaded"
-        and isinstance(a.get("size"), int) and a["size"] > 0 for a in assets
+        and isinstance(a.get("size"), int) and 0 < a["size"] <= MAX_ARCHIVE_BYTES for a in release["assets"]
     ):
         return {"verified": True, "repo": repo, "release": core.ARCHIVE_RELEASE, "asset": expected}
     return {"verified": False, "reason": f"expected archived asset not found in {core.ARCHIVE_RELEASE}: {expected}"}

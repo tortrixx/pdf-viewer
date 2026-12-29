@@ -20,6 +20,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 import support  # tests/support.py (adds scripts/ to sys.path)
@@ -107,10 +108,18 @@ class UpdateDecisionTests(FixtureCase):
         with mock.patch.object(sync, "_github_get", side_effect=fake_get):
             res = sync.find_verified_archive(version["build_id"], "b" * 64, repo="tortrixx/pdf-viewer")
         self.assertFalse(res["verified"])
-        with mock.patch.object(sync, "_github_get", side_effect=OSError("offline")):
-            res = sync.find_verified_archive(version["build_id"], "a" * 64, repo="tortrixx/pdf-viewer")
-        self.assertFalse(res["verified"])
-        self.assertIn("lookup failed", res["reason"])
+        oversized = {"name": good, "state": "uploaded", "size": archive.MAX_ARCHIVE_BYTES + 1}
+        with mock.patch.object(sync, "_github_get", return_value={"assets": [oversized]}):
+            self.assertFalse(sync.find_verified_archive(version["build_id"], "a" * 64)["verified"])
+
+    def test_archive_lookup_failure_does_not_request_redeployment(self) -> None:
+        args = ("1.2.3+abcdef123456", "a" * 64)
+        with mock.patch.object(sync, "_github_get", side_effect=HTTPError("", 404, "", {}, None)):
+            self.assertFalse(sync.find_verified_archive(*args)["verified"])
+        for error in (OSError("offline"), HTTPError("", 503, "", {}, None)):
+            with mock.patch.object(sync, "_github_get", side_effect=error):
+                with self.assertRaisesRegex(sync.SyncError, "lookup failed"):
+                    sync.find_verified_archive(*args)
 
     def test_skip_requires_exact_verified_archive(self) -> None:
         tree, meta = support.make_upstream()

@@ -432,16 +432,26 @@ jobs:
             echo "packed archive $ARCHIVE_NAME does not match the live-verified candidate $EXPECTED_ARCHIVE" >&2
             exit 1
           fi
-          if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if ! assets=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets); then
             gh release create "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Verified PDF Viewer build archives" \
               --notes "Rollback archives for $SITE_URL. Assets are complete verified site trees packed by scripts/archive.py. The newest 3 builds are kept. Restore with the workflow_dispatch rollback_to input." >/dev/null
+            assets='{"assets":[]}'
           fi
-          gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
+          # --clobber deletes before uploading. Never replace a usable rollback asset.
+          existing=$(jq -r --arg name "$ARCHIVE_NAME" '
+            .assets[] | select(.name == $name) |
+            if .state == "uploaded" and .size > 0 and .size <= 314572800 then "ready" else "incomplete" end
+          ' <<< "$assets")
+          if [ "$existing" = "incomplete" ]; then
+            gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
+          elif [ -z "$existing" ]; then
+            gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY"
+          fi
           # Bound retention to newest 3 archive assets. Also remove older archives of the same build
           # ID. Keep one archive per build.
           view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets | map(select(.state == "uploaded" and .size > 0)) | sort_by(.createdAt) | reverse | .[].name')
+            --jq '.assets | map(select(.state == "uploaded" and .size > 0 and .size <= 314572800)) | sort_by(.createdAt) | reverse | .[].name')
           grep -Fxq "$ARCHIVE_NAME" <<< "$view" || { echo "uploaded archive not found" >&2; exit 1; }
           # A previous failed prune can leave multiple revisions of any build.
           kept=("$BUILD_ID")
@@ -481,7 +491,7 @@ jobs:
             echo ""
             echo "- Candidate: \`$BUILD_ID\`, digest \`$EXPECTED_ARTIFACT_DIGEST\`"
             echo "- Expected asset: \`$EXPECTED_ARCHIVE\` in release \`$ARCHIVE_RELEASE\`."
-            echo "- If that asset is uploaded and nonempty, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
+            echo "- If that asset is uploaded, nonempty and at most 300 MiB, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
             echo "- If the asset is absent or incomplete, the next scheduled/manual check rebuilds and redeploys because the exact marker is missing; a manual \`force=true\` run retries immediately."
             echo "- To restore an older archived build, dispatch with \`rollback_to=<build ID>\`; set \`AUTO_UPDATE=false\` if that rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"

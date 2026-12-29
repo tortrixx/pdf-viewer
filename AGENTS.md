@@ -166,8 +166,10 @@ Anchors and intended edits:
   only and 3.12-compatible. Build/test uses the uv-managed Python 3.13 venv.
 
 - Unless paused, build runs offline tests before planning. An unchanged run checks two upstream snapshots,
-  live `version.json`, HTML and SW, adapter fingerprint and an uploaded, nonempty asset named
-  `pdf-viewer-<build_id>-<artifact_digest>.tar.gz` in `builds`. Skip Playwright installation,
+  live `version.json`, HTML and SW, adapter fingerprint and an uploaded, nonempty asset
+  (at most 300 MiB) named `pdf-viewer-<build_id>-<artifact_digest>.tar.gz` in `builds`.
+  A missing release (404) or missing usable asset triggers recovery. Other release lookup
+  errors stop planning before deployment. Skip Playwright installation,
   full download and deployment on either skip path.
 - For a sync, validate raw bytes, patch and write `version.json`. For rollback, select the
   newest complete archive for the exact build ID. `scripts/archive.py` enforces compressed
@@ -183,8 +185,10 @@ Anchors and intended edits:
   digest. Live verification fetches all precache entries, SW, legacy extras and `.nojekyll`
   and recomputes the digest. Only `version.json` itself is excluded. Its metadata is not
   authenticated by the digest.
-- Only a live-verified sync can pack and upload a matching archive. Retain three distinct
-  builds, newest revision per ID. Rollback leaves retention alone. Set `AUTO_UPDATE=false`
+- Only a live-verified sync can pack and upload a matching archive. Reuse an uploaded
+  exact match within the size limit, including its original `version.json`. Replace only
+  incomplete or oversized matches. Retain the current archive and the two most recently
+  uploaded other builds, one revision per ID. Rollback leaves retention alone. Set `AUTO_UPDATE=false`
   to keep a rollback pinned. Treat write access to main and Releases as deployment authority.
 - A marker proves prior verification under that trust assumption. Skips cannot detect later
   CDN corruption or a failed redeploy of an already archived tree. Service Worker scope
