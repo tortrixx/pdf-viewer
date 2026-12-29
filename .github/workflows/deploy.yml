@@ -61,6 +61,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      PAUSED: ${{ github.event_name == 'schedule' && vars.AUTO_UPDATE == 'false' }}
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       build_id: ${{ steps.candidate.outputs.build_id }}
@@ -68,22 +70,26 @@ jobs:
       upstream_build: ${{ steps.candidate.outputs.upstream_build }}
     steps:
       - name: Check out this repository
+        if: env.PAUSED != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
+        if: env.PAUSED != 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.8"
           enable-cache: false
 
       - name: Create Python 3.13 virtual environment
+        if: env.PAUSED != 'true'
         run: |
           export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
           uv venv .venv --python 3.13
 
       - name: Run offline pipeline tests (update decisions, sync guards, rollback)
+        if: env.PAUSED != 'true'
         run: .venv/bin/python -m unittest discover -s tests -v
 
       - name: Decide rollback / sync / skip
@@ -91,7 +97,6 @@ jobs:
         env:
           ROLLBACK_TO: ${{ inputs.rollback_to }}
           FORCE: ${{ inputs.force }}
-          AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -116,8 +121,7 @@ jobs:
             echo "rollback_asset=$asset" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          auto_update="$(printf '%s' "$AUTO_UPDATE" | tr '[:upper:]' '[:lower:]')"
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$auto_update" = "false" ]; then
+          if [ "$PAUSED" = "true" ]; then
             {
               echo "mode=skip"
               echo "skip_kind=auto-update-paused"
@@ -284,7 +288,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      actions: read
       contents: read
       pages: write
       id-token: write
@@ -397,7 +400,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      actions: read
       contents: write
     steps:
       - name: Check out archive scripts
@@ -411,7 +413,7 @@ jobs:
           name: pdf-viewer-site
           path: ${{ runner.temp }}/site
 
-      - name: Pack, upload and prune rollback archives (keep newest 3 builds)
+      - name: Pack, upload and prune rollback archives (keep 3 distinct builds)
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ needs.build-and-test.outputs.build_id }}
@@ -430,16 +432,25 @@ jobs:
             echo "packed archive $ARCHIVE_NAME does not match the live-verified candidate $EXPECTED_ARCHIVE" >&2
             exit 1
           fi
-          if ! gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if ! assets=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets); then
             gh release create "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Verified PDF Viewer build archives" \
-              --notes "Rollback archives for $SITE_URL. Assets are complete verified site trees packed by scripts/archive.py. The newest 3 builds are kept. Restore with the workflow_dispatch rollback_to input." >/dev/null
+              --notes "Rollback archives for $SITE_URL. Keep the last synced build and the two most recently uploaded other builds. Restore with the workflow_dispatch rollback_to input." >/dev/null
+            assets='{"assets":[]}'
           fi
-          gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
-          # Bound retention to newest 3 archive assets. Also remove older archives of the same build
-          # ID. Keep one archive per build.
+          # --clobber deletes before uploading. Never replace a usable rollback asset.
+          existing=$(jq -r --arg name "$ARCHIVE_NAME" '
+            .assets[] | select(.name == $name) |
+            if .state == "uploaded" and .size > 0 and .size <= 314572800 then "ready" else "incomplete" end
+          ' <<< "$assets")
+          if [ "$existing" = "incomplete" ]; then
+            gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
+          elif [ -z "$existing" ]; then
+            gh release upload "$ARCHIVE_RELEASE" "$ARCHIVE" --repo "$GITHUB_REPOSITORY"
+          fi
+          # Keep this sync's archive even when reusing an older upload.
           view=$(gh release view "$ARCHIVE_RELEASE" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets | map(select(.state == "uploaded" and .size > 0)) | sort_by(.createdAt) | reverse | .[].name')
+            --jq '.assets | map(select(.state == "uploaded" and .size > 0 and .size <= 314572800)) | sort_by(.createdAt) | reverse | .[].name')
           grep -Fxq "$ARCHIVE_NAME" <<< "$view" || { echo "uploaded archive not found" >&2; exit 1; }
           # A previous failed prune can leave multiple revisions of any build.
           kept=("$BUILD_ID")
@@ -453,14 +464,14 @@ jobs:
               gh release delete-asset "$ARCHIVE_RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
             fi
           done <<< "$view"
-          echo "Rollback archive recorded: $ARCHIVE_NAME (retention: newest 3 builds)"
+          echo "Rollback archive recorded: $ARCHIVE_NAME"
           {
             echo ""
             echo "## Rollback archive recorded"
             echo ""
             echo "- Asset: \`$ARCHIVE_NAME\` in release \`$ARCHIVE_RELEASE\`"
             echo "- Build ID: \`$BUILD_ID\`; artifact digest: \`$EXPECTED_ARTIFACT_DIGEST\`"
-            echo "- Retention: newest 3 builds; one archive per build ID."
+            echo "- Retention: this build and the two most recently uploaded other builds, one archive per ID."
             echo "- Restore: run this workflow with \`rollback_to\` set to the build ID; the archived tree is restored and tested before deployment, then live-verified. A failure is not an automatic rollback."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -479,7 +490,7 @@ jobs:
             echo ""
             echo "- Candidate: \`$BUILD_ID\`, digest \`$EXPECTED_ARTIFACT_DIGEST\`"
             echo "- Expected asset: \`$EXPECTED_ARCHIVE\` in release \`$ARCHIVE_RELEASE\`."
-            echo "- If that asset is uploaded and nonempty, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
+            echo "- If that asset is uploaded, nonempty and at most 300 MiB, the durable verification marker is present. A later no-change run will skip and will **not** retry archive pruning; retry pruning with a manual dispatch using \`force=true\` (or at the next actual sync)."
             echo "- If the asset is absent or incomplete, the next scheduled/manual check rebuilds and redeploys because the exact marker is missing; a manual \`force=true\` run retries immediately."
             echo "- To restore an older archived build, dispatch with \`rollback_to=<build ID>\`; set \`AUTO_UPDATE=false\` if that rollback should remain pinned."
           } >> "$GITHUB_STEP_SUMMARY"

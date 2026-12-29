@@ -38,7 +38,7 @@ upstream licence files, is byte-identical to the synced upstream build:
   untouched.
 - `drive.js` — Google OAuth is restricted to Anomaly's own hosts; on this self-hosted origin
   Drive operations reject locally with a clear message before any Google request. See §7.
-- `snippets/reader-desktop-*/inline2.js` — the OCR import reports unavailability through
+- The `readerOcrLoad` binding in `snippets/reader-desktop-*/inline*.js` reports OCR unavailability through
   the existing failure handler. The main WASM and its required JS exports remain intact.
 - `index.html` — loads the new `remote-pdf.js` module, replaces the first-visit notice's Drive /
   `../privacy/` fine print with an unofficial-copy notice and links to upstream privacy and these notices, and is
@@ -115,9 +115,9 @@ available in the same way.
 The upstream app embeds an acknowledgements list generated from its pinned `Cargo.lock`; the
 same list is displayed in the upstream About → Acknowledgements screen and is preserved in
 `app.data`. After removing duplicate entries, [`licenses/acknowledgements.tsv`](licenses/acknowledgements.tsv)
-lists **355 unique crate/version pairs** with their SPDX expressions.
+lists **357 unique crate/version pairs** with their SPDX expressions.
 
-The 355 crates are overwhelmingly MIT/Apache-2.0 variants. Canonical texts for the other
+The crates are overwhelmingly MIT/Apache-2.0 variants. Canonical texts for the other
 families that appear in this build are included:
 
 - MIT / Apache-2.0 — [`licenses/upstream/`](licenses/upstream/)
@@ -187,7 +187,7 @@ fork with your own OAuth client and adapters (the original Google scopes `drive.
 - All web LICENSE/NOTICE files shipped by upstream are preserved unchanged; do not delete
   `assets/LICENSE_*`, `assets/LICENSE-cmaps.txt`, `assets/DancingScript-OFL.txt` or
   `fonts/LICENSE-*.txt` from the mirrored site.
-- The acknowledgements and dependency versions above describe `1.6.0+ef2f808b8ca7`.
+- The crate acknowledgements reflect upstream build `1.9.1+93722a1be6a9`.
   Automatic sync preserves files listed in the upstream manifest but does not regenerate
   this inventory, verify every licence or copy this repository’s full notice bundle into
   the site archive. Keep this notice and the linked sources available with any redistribution.

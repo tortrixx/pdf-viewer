@@ -20,6 +20,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 import support  # tests/support.py (adds scripts/ to sys.path)
@@ -107,10 +108,18 @@ class UpdateDecisionTests(FixtureCase):
         with mock.patch.object(sync, "_github_get", side_effect=fake_get):
             res = sync.find_verified_archive(version["build_id"], "b" * 64, repo="tortrixx/pdf-viewer")
         self.assertFalse(res["verified"])
-        with mock.patch.object(sync, "_github_get", side_effect=OSError("offline")):
-            res = sync.find_verified_archive(version["build_id"], "a" * 64, repo="tortrixx/pdf-viewer")
-        self.assertFalse(res["verified"])
-        self.assertIn("lookup failed", res["reason"])
+        oversized = {"name": good, "state": "uploaded", "size": archive.MAX_ARCHIVE_BYTES + 1}
+        with mock.patch.object(sync, "_github_get", return_value={"assets": [oversized]}):
+            self.assertFalse(sync.find_verified_archive(version["build_id"], "a" * 64)["verified"])
+
+    def test_archive_lookup_failure_does_not_request_redeployment(self) -> None:
+        args = ("1.2.3+abcdef123456", "a" * 64)
+        with mock.patch.object(sync, "_github_get", side_effect=HTTPError("", 404, "", {}, None)):
+            self.assertFalse(sync.find_verified_archive(*args)["verified"])
+        for error in (OSError("offline"), HTTPError("", 503, "", {}, None)):
+            with mock.patch.object(sync, "_github_get", side_effect=error):
+                with self.assertRaisesRegex(sync.SyncError, "lookup failed"):
+                    sync.find_verified_archive(*args)
 
     def test_skip_requires_exact_verified_archive(self) -> None:
         tree, meta = support.make_upstream()
@@ -349,7 +358,7 @@ class PatchTests(FixtureCase):
         self.assertFalse((site / "ocr").exists())
         self.assertNotIn("extras", version["integrity"])
         self.assertNotIn("extras_sha256", version["upstream"])
-        self.assertIn(core.ocr_snippet(tree), version["adapter"]["modified"])
+        self.assertIn("snippets/reader-desktop-test/inline3.js", version["adapter"]["modified"])
         self.assertEqual((raw / "pwa.js").read_bytes(), tree["pwa.js"])
         self.assertEqual((raw / "index.html").read_bytes(), tree["index.html"])
 
@@ -370,7 +379,17 @@ class PatchTests(FixtureCase):
         support.write_tree(tree, raw)
         with self.assertRaises(patch.PatchError) as caught:
             patch.apply_adaptation(raw, meta, self.td / "out", ROOT)
-        self.assertIn("drive.js prepare", str(caught.exception))
+        self.assertIn("drive.js export function prepare(hint)", str(caught.exception))
+
+    def test_unrelated_upstream_edits_preserve_adapter(self) -> None:
+        drive = support.DRIVE_JS.replace("192833156404", "111111111111").replace(
+            "  const ask", "  // Updated sign-in notes\n  const ask")
+        with mock.patch.object(support, "PWA_JS", support.PWA_JS.replace("The files", "Files")), \
+             mock.patch.object(support, "DRIVE_JS", drive), \
+             mock.patch.object(support, "INDEX_HTML", support.INDEX_HTML.replace(patch.BOOT_SCRIPT, "\n" + patch.BOOT_SCRIPT)):
+            _, _, _, site, _, _ = self.build_site()
+        self.assertTrue(verify.verify_static(site, ROOT)["ok"])
+        self.assertIn("111111111111", (site / "drive.js").read_text())
 
     def test_directory_links_rejected_before_copy_and_deploy(self) -> None:
         _, meta, _, site, raw, _ = self.build_site()
@@ -658,7 +677,8 @@ class WorkflowGuardrailTests(unittest.TestCase):
         self.assertIn("scripts/archive.py restore", self.text)
         self.assertIn("scripts/archive.py pack", self.text)
         self.assertIn("delete-asset", self.text)
-        self.assertIn("newest 3", self.text)
+        self.assertIn('kept=("$BUILD_ID")', self.text)
+        self.assertIn('${#kept[@]} -lt 3', self.text)
         self.assertIn("--wait-seconds 300", self.text)
 
     def test_hidden_files_survive_artifact_transfer(self) -> None:
@@ -690,13 +710,15 @@ class WorkflowGuardrailTests(unittest.TestCase):
 
     def test_scheduled_updates_can_be_paused_without_blocking_manual_runs(self) -> None:
         plan_block = self.text[self.text.index("      - name: Decide rollback / sync / skip"):self.text.index("      - name: Install Playwright")]
-        self.assertIn("AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}", plan_block)
+        setup = self.text.split("  build-and-test:", 1)[1].split("      - name: Decide rollback", 1)[0]
+        self.assertIn("PAUSED: ${{ github.event_name == 'schedule' && vars.AUTO_UPDATE == 'false' }}", setup)
+        for step in setup.split("      - name: ")[1:]:
+            self.assertIn("if: env.PAUSED != 'true'", step)
         rollback = plan_block.index('if [ -n "$ROLLBACK_TO" ]')
-        pause = plan_block.index('if [ "$GITHUB_EVENT_NAME" = "schedule" ]')
+        pause = plan_block.index('if [ "$PAUSED" = "true" ]')
         check = plan_block.index("scripts/sync.py check")
         self.assertLess(rollback, pause)
         self.assertLess(pause, check)
-        self.assertIn('"$auto_update" = "false"', plan_block)
         self.assertIn("skip_kind=auto-update-paused", plan_block)
         self.assertIn("manual workflow_dispatch remains available", plan_block)
         self.assertIn("Automatic update paused", self.text)

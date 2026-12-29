@@ -27,12 +27,8 @@ class PatchError(IntegrityError):
 
 
 # --- pwa.js: expose a queue-add for the adapter. No existing behaviour is changed. -------------
-PWA_OLD = """  /** The files the app was opened with since the last call, as [name, bytes] pairs. */
-  takeLaunched: () => launched.splice(0),
-};"""
-
-PWA_NEW = """  /** The files the app was opened with since the last call, as [name, bytes] pairs. */
-  takeLaunched: () => launched.splice(0),
+PWA_OLD = "takeLaunched: () => launched.splice(0),"
+PWA_NEW = PWA_OLD + """
   /** pdf-viewer's ?file= adapter (remote-pdf.js) hands a fetched PDF to the same launched queue
    *  the installed app's launchQueue uses. The desktop and mobile apps both drain it natively. */
   launch(name, bytes) {
@@ -40,22 +36,16 @@ PWA_NEW = """  /** The files the app was opened with since the last call, as [na
     launched.push([name, bytes]);
     tell();
     return true;
-  },
-};"""
+  },"""
 
 # --- drive.js: refuse Anomaly's OAuth client on third-party origins before any Google request. ---
-DRIVE_CONST_OLD = """const CLIENTS = { "dev.anoma.ly": "587457122772-h3ekje4ag8ks4ks6uocksh5aahvjgnu8.apps.googleusercontent.com" };
-const CLIENT = "192833156404-ia7dn3cgnr5iffg1jash54vm7riq14tc.apps.googleusercontent.com";
-"""
-
-DRIVE_CONST_NEW = """const CLIENTS = { "dev.anoma.ly": "587457122772-h3ekje4ag8ks4ks6uocksh5aahvjgnu8.apps.googleusercontent.com" };
-const CLIENT = "192833156404-ia7dn3cgnr5iffg1jash54vm7riq14tc.apps.googleusercontent.com";
-// pdf-viewer: Google's OAuth clients are bound to the origins configured for them. This mirror is
+DRIVE_CONST_OLD = "const CLIENTS = {"
+DRIVE_CONST_NEW = """// pdf-viewer: Google's OAuth clients are bound to the origins configured for them. This mirror is
 // not an Anomaly origin, so only use the upstream clients on Anomaly's own hosts; elsewhere report
 // a clear error instead of asking Google with a client that is not ours.
 const OFFICIAL_HOSTS = new Set(["anoma.ly", "www.anoma.ly", "dev.anoma.ly"]);
 const DRIVE_DISABLED = "Google Drive is not available in this self-hosted viewer.";
-"""
+""" + DRIVE_CONST_OLD
 
 DRIVE_CLIENT_OLD = """  return CLIENTS[location.hostname] ?? CLIENT;
 """
@@ -63,51 +53,13 @@ DRIVE_CLIENT_OLD = """  return CLIENTS[location.hostname] ?? CLIENT;
 DRIVE_CLIENT_NEW = """  return OFFICIAL_HOSTS.has(location.hostname) ? (CLIENTS[location.hostname] ?? CLIENT) : "";
 """
 
-DRIVE_PREPARE_OLD = """export function prepare(hint) {
-  if (hint && user && hint !== user) {
-"""
-
-DRIVE_PREPARE_NEW = """export function prepare(hint) {
-  if (!clientId()) return Promise.reject(failure("failed", DRIVE_DISABLED));
-  if (hint && user && hint !== user) {
-"""
-
-DRIVE_OPEN_OLD = """export async function open(id, keys, exported) {
-  const file = `${FILES}/${encodeURIComponent(id)}`;
-"""
-
-DRIVE_OPEN_NEW = """export async function open(id, keys, exported) {
-  if (!clientId()) throw failure("failed", DRIVE_DISABLED);
-  const file = `${FILES}/${encodeURIComponent(id)}`;
-"""
-
-DRIVE_UPLOAD_OLD = """export async function upload(id, folder, keys, name, bytes) {
-  if (id) {
-"""
-
-DRIVE_UPLOAD_NEW = """export async function upload(id, folder, keys, name, bytes) {
-  if (!clientId()) throw failure("failed", DRIVE_DISABLED);
-  if (id) {
-"""
-
-DRIVE_SIGNIN_OLD = """export function signIn() {
-  const ask = () =>
-"""
-
-DRIVE_SIGNIN_NEW = """export function signIn() {
-  if (!clientId()) return Promise.reject(failure("failed", DRIVE_DISABLED));
-  const ask = () =>
-"""
+DRIVE_REJECT = '\n  if (!clientId()) return Promise.reject(failure("failed", DRIVE_DISABLED));'
+DRIVE_THROW = '\n  if (!clientId()) throw failure("failed", DRIVE_DISABLED);'
 
 # --- index.html: one extra module (before boot.js), and a truthful self-hosted notice. ---------
-INDEX_SCRIPTS_OLD = """<script type="module" src="./pwa.js"></script>
-<script type="module" src="./boot.js"></script>
-"""
-
-INDEX_SCRIPTS_NEW = """<script type="module" src="./pwa.js"></script>
-<script type="module" src="./remote-pdf.js"></script>
-<script type="module" src="./boot.js"></script>
-"""
+PWA_SCRIPT = '<script type="module" src="./pwa.js"></script>'
+BOOT_SCRIPT = '<script type="module" src="./boot.js"></script>'
+REMOTE_SCRIPT = '<script type="module" src="./remote-pdf.js"></script>'
 
 NOTICE_OLD = """    <p class="fine">Google Drive is optional. If you connect it, files go straight between this browser and your own Drive. <a href="../privacy/" target="_blank" rel="noopener">Privacy policy</a></p>
 """
@@ -210,21 +162,23 @@ def _apply_patches(site: Path, repo_root: Path, snippet: str) -> None:
     # drive.js: pin OAuth to Anomaly hosts (unless a self-hoster stamps their own client ID) and
     # reject Drive operations locally, before any Google script or network request.
     drive = _read_text(site / "drive.js")
-    for old, new, label in (
-        (DRIVE_CONST_OLD, DRIVE_CONST_NEW, "drive.js OAuth constants"),
-        (DRIVE_CLIENT_OLD, DRIVE_CLIENT_NEW, "drive.js clientId fallback"),
-        (DRIVE_PREPARE_OLD, DRIVE_PREPARE_NEW, "drive.js prepare"),
-        (DRIVE_OPEN_OLD, DRIVE_OPEN_NEW, "drive.js open"),
-        (DRIVE_UPLOAD_OLD, DRIVE_UPLOAD_NEW, "drive.js upload"),
-        (DRIVE_SIGNIN_OLD, DRIVE_SIGNIN_NEW, "drive.js signIn"),
+    drive = replace_once(drive, DRIVE_CONST_OLD, DRIVE_CONST_NEW, "drive.js OAuth constants")
+    drive = replace_once(drive, DRIVE_CLIENT_OLD, DRIVE_CLIENT_NEW, "drive.js clientId fallback")
+    for signature, guard in (
+        ("export function prepare(hint) {", DRIVE_REJECT),
+        ("export async function open(id, keys, exported) {", DRIVE_THROW),
+        ("export async function upload(id, folder, keys, name, bytes) {", DRIVE_THROW),
+        ("export function signIn() {", DRIVE_REJECT),
     ):
-        drive = replace_once(drive, old, new, label)
+        drive = replace_once(drive, signature, signature + guard, f"drive.js {signature}")
     (site / "drive.js").write_text(drive, encoding="utf-8")
 
     # index.html: add the adapter module, and correct the notice/fine-print for this unofficial,
     # Drive-disabled deployment. The build ID is re-stamped after the list of files is computed.
     index = _read_text(site / "index.html")
-    index = replace_once(index, INDEX_SCRIPTS_OLD, INDEX_SCRIPTS_NEW, "index.html module scripts")
+    if index.count(BOOT_SCRIPT) != 1 or index.find(PWA_SCRIPT) > index.find(BOOT_SCRIPT):
+        raise PatchError("expected one boot.js module after pwa.js")
+    index = replace_once(index, PWA_SCRIPT, PWA_SCRIPT + "\n" + REMOTE_SCRIPT, "index.html pwa.js module")
     index = replace_once(index, NOTICE_OLD, NOTICE_NEW, "index.html self-hosted notice")
     (site / "index.html").write_text(index, encoding="utf-8")
 
@@ -260,7 +214,7 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
     temp = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=str(out.parent.resolve())))
     try:
         shutil.copytree(site_in, temp, dirs_exist_ok=True, symlinks=True)
-        snippet = core.ocr_snippet(e["path"] for e in old_entries)
+        snippet = core.ocr_snippet(temp)
         _apply_patches(temp, repo_root, snippet)
 
         new_index_text = _read_text(temp / "index.html")

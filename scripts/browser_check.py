@@ -474,7 +474,8 @@ class Runner:
                 self.external_requests.append(req.url)
             if f"{parsed.scheme}://{parsed.netloc}" == self.other_origin:
                 self.external_requests.append(req.url)
-        page.on("request", on_request)
+        # Service Worker fetches are visible only at the browser context level.
+        page.context.on("request", on_request)
         page.on("console", lambda m: self.console.append((m.type, m.text)))
         page.on("pageerror", lambda e: self.page_errors.append(str(e)))
 
@@ -883,6 +884,7 @@ def test_mobile(r: Runner, browser) -> None:
     page.goto(r.base + "?view=mobile", wait_until="load", timeout=60_000)
     snap = r.wait_ar(page, lambda s: "Back" in s or "Recent" in s or "Open" in s, timeout=30, label="mobile home")
     r.check("no-param mobile native UI", "Couldn't open this PDF" not in r.shadow_text(page), snap[:400])
+    r.check("mobile: no Service Worker registration", not page.evaluate("() => navigator.serviceWorker.getRegistrations().then(rs => rs.length)"))
     r.record("mobile native UI starts without ?file", "no adapter overlay")
     r.check("mobile: no external requests", not r.external_requests, str(r.external_requests[-5:]))
     r.check("mobile: no page errors", not r.page_errors, "; ".join(r.page_errors[:3]))
@@ -900,7 +902,7 @@ def test_on_demand_degradation(r: Runner, browser) -> None:
     r.wait_ar(page, lambda s: "Open a PDF" in s or "Back" in s, label="app for degradation checks")
     if not r.legacy:
         # Use an isolated module instance so the app cannot drain the event before we inspect it.
-        snippet = core.ocr_snippet(core.all_site_files(r.site))
+        snippet = core.ocr_snippet(r.site)
         events = page.evaluate("""async path => {
             const ocr = await import("./" + path + "?test");
             ocr.readerOcrLoad();

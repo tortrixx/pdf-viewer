@@ -51,7 +51,9 @@ overview; this file records the rules that keep the mirror small, reproducible a
 
 Every textual hunk is an exact literal replacement and must match **exactly once**; a changed
 anchor raises `PatchError` and produces no output. Never replace this with fuzzy matching,
-regex over bundled JS, or a silent fallback. When upstream changes an anchor:
+regex over bundled JS, or a silent fallback. Anchor insertions to the required queue property,
+function signatures and module tags. Keep unrelated comments, OAuth ID values and function
+bodies out of those anchors. When upstream changes an anchor:
 
 1. Read the new upstream source at the matching production commit and understand the change.
 2. Update the anchor and the corresponding fixture in `tests/support.py` (the fixture uses the
@@ -75,7 +77,8 @@ Anchors and intended edits:
   `google-client-id` meta must remain empty; `patch.py` refuses a non-empty upstream value and
   `verify.py` re-asserts it. Enabling Drive is out of scope and would require a deliberate fork
   with your own OAuth client plus matching verification/test changes.
-- Keep the WASM imports in `snippets/reader-desktop-*/inline2.js`. Replace exactly one
+- Locate the unique desktop `inline*.js` binding by the literal `export function readerOcrLoad() {`
+  declaration. Module numbers differ across releases. Keep the WASM imports and replace exactly one
   dynamic OCR import with a local rejection handled by its existing `loadFailed` catch.
   Never load the bridge, worker, side WASM or model URLs. Check the event path and scan
   rendering when the upstream binding changes. Static verification reverses the edit
@@ -135,8 +138,9 @@ Anchors and intended edits:
 
 - Triggers: Monday `0 1 * * 1` (09:00 Beijing) and `workflow_dispatch` (`force`, `rollback_to`).
   No `push`/`pull_request` trigger; no auto-commit; no loop.
-- **Pause automatic updates:** the plan step checks Repository Variable `vars.AUTO_UPDATE` only for
-  `schedule` runs; when it equals `false` (case-insensitive), it outputs `mode=skip` and
+- **Pause automatic updates:** the build job sets `PAUSED` only for scheduled runs with
+  `vars.AUTO_UPDATE` equal to `false` (case-insensitive). It skips checkout, uv setup,
+  virtual environment creation and offline tests. The plan step outputs `mode=skip` and
   `skip_kind=auto-update-paused` before any upstream or deployed-site read. Unset/`true` enables
   weekly updates. The `rollback_to` branch is evaluated first, and `workflow_dispatch` is never
   paused, so manual update and rollback remain available. The paused skip summary is distinct from
@@ -150,8 +154,8 @@ Anchors and intended edits:
   and archive pruning) never overlap. A running run is not cancelled; a newer pending run may
   replace an older pending one.
 - Top-level `permissions: {}`. Jobs only run for `tortrixx/pdf-viewer` on `main`. Build/test has
-  `contents: read` only. Deploy gets `pages: write`, `id-token: write`, `actions: read`,
-  `contents: read`. Archive gets `contents: write`, `actions: read`; it runs only after build +
+  `contents: read` only. Deploy gets `pages: write`, `id-token: write` and
+  `contents: read`. Archive gets `contents: write` only. It runs only after build +
   deploy succeed. Deploy uses the `github-pages` environment.
 - All third-party Actions are pinned to full commit SHAs with version comments; update them
   deliberately. Use `astral-sh/setup-uv` (pinned) to create the Python 3.13 venv, then pinned
@@ -164,9 +168,11 @@ Anchors and intended edits:
   24.04) for `verify.py live` and `archive.py`; those modules and `core.py` are standard-library
   only and 3.12-compatible. Build/test uses the uv-managed Python 3.13 venv.
 
-- Build runs offline tests before planning. An unchanged run checks two upstream snapshots,
-  live `version.json`, HTML and SW, adapter fingerprint and an uploaded, nonempty asset named
-  `pdf-viewer-<build_id>-<artifact_digest>.tar.gz` in `builds`. Skip Playwright installation,
+- Unless paused, build runs offline tests before planning. An unchanged run checks two upstream snapshots,
+  live `version.json`, HTML and SW, adapter fingerprint and an uploaded, nonempty asset
+  (at most 300 MiB) named `pdf-viewer-<build_id>-<artifact_digest>.tar.gz` in `builds`.
+  A missing release (404) or missing usable asset triggers recovery. Other release lookup
+  errors stop planning before deployment. Skip Playwright installation,
   full download and deployment on either skip path.
 - For a sync, validate raw bytes, patch and write `version.json`. For rollback, select the
   newest complete archive for the exact build ID. `scripts/archive.py` enforces compressed
@@ -182,8 +188,10 @@ Anchors and intended edits:
   digest. Live verification fetches all precache entries, SW, legacy extras and `.nojekyll`
   and recomputes the digest. Only `version.json` itself is excluded. Its metadata is not
   authenticated by the digest.
-- Only a live-verified sync can pack and upload a matching archive. Retain three distinct
-  builds, newest revision per ID. Rollback leaves retention alone. Set `AUTO_UPDATE=false`
+- Only a live-verified sync can pack and upload a matching archive. Reuse an uploaded
+  exact match within the size limit, including its original `version.json`. Replace only
+  incomplete or oversized matches. Retain the current archive and the two most recently
+  uploaded other builds, one revision per ID. Rollback leaves retention alone. Set `AUTO_UPDATE=false`
   to keep a rollback pinned. Treat write access to main and Releases as deployment authority.
 - A marker proves prior verification under that trust assumption. Skips cannot detect later
   CDN corruption or a failed redeploy of an already archived tree. Service Worker scope

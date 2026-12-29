@@ -159,7 +159,7 @@ def verify_static(site: Path, repo_root: Path | None = None) -> dict:
     new_map = {e["path"]: e["sha256"] for e in entries[1:]}
     _expect(set(new_map) - set(old_map) == {"remote-pdf.js"}, f"unexpected added precache files: {sorted(set(new_map) - set(old_map))}")
     _expect(set(old_map) - set(new_map) == set(), f"missing upstream precache files: {sorted(set(old_map) - set(new_map))}")
-    snippet = None if adapter["version"] == "1" else core.ocr_snippet(old_map)
+    snippet = None if adapter["version"] == "1" else core.ocr_snippet(site)
     for path, old_hash in old_map.items():
         if path == snippet:
             binding = (site / path).read_text(encoding="utf-8")
