@@ -135,8 +135,9 @@ Anchors and intended edits:
 
 - Triggers: Monday `0 1 * * 1` (09:00 Beijing) and `workflow_dispatch` (`force`, `rollback_to`).
   No `push`/`pull_request` trigger; no auto-commit; no loop.
-- **Pause automatic updates:** the plan step checks Repository Variable `vars.AUTO_UPDATE` only for
-  `schedule` runs; when it equals `false` (case-insensitive), it outputs `mode=skip` and
+- **Pause automatic updates:** the build job sets `PAUSED` only for scheduled runs with
+  `vars.AUTO_UPDATE` equal to `false` (case-insensitive). It skips checkout, uv setup,
+  virtual environment creation and offline tests. The plan step outputs `mode=skip` and
   `skip_kind=auto-update-paused` before any upstream or deployed-site read. Unset/`true` enables
   weekly updates. The `rollback_to` branch is evaluated first, and `workflow_dispatch` is never
   paused, so manual update and rollback remain available. The paused skip summary is distinct from
@@ -150,8 +151,8 @@ Anchors and intended edits:
   and archive pruning) never overlap. A running run is not cancelled; a newer pending run may
   replace an older pending one.
 - Top-level `permissions: {}`. Jobs only run for `tortrixx/pdf-viewer` on `main`. Build/test has
-  `contents: read` only. Deploy gets `pages: write`, `id-token: write`, `actions: read`,
-  `contents: read`. Archive gets `contents: write`, `actions: read`; it runs only after build +
+  `contents: read` only. Deploy gets `pages: write`, `id-token: write` and
+  `contents: read`. Archive gets `contents: write` only. It runs only after build +
   deploy succeed. Deploy uses the `github-pages` environment.
 - All third-party Actions are pinned to full commit SHAs with version comments; update them
   deliberately. Use `astral-sh/setup-uv` (pinned) to create the Python 3.13 venv, then pinned
@@ -164,7 +165,7 @@ Anchors and intended edits:
   24.04) for `verify.py live` and `archive.py`; those modules and `core.py` are standard-library
   only and 3.12-compatible. Build/test uses the uv-managed Python 3.13 venv.
 
-- Build runs offline tests before planning. An unchanged run checks two upstream snapshots,
+- Unless paused, build runs offline tests before planning. An unchanged run checks two upstream snapshots,
   live `version.json`, HTML and SW, adapter fingerprint and an uploaded, nonempty asset named
   `pdf-viewer-<build_id>-<artifact_digest>.tar.gz` in `builds`. Skip Playwright installation,
   full download and deployment on either skip path.

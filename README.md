@@ -39,13 +39,14 @@ static and Chromium checks before publication. Live verification precedes archiv
 A changed spell module requires review of the corresponding MPL source.
 
 Set the Actions repository variable `AUTO_UPDATE=false` to pause scheduled updates.
+Paused runs skip checkout, Python setup, tests and site checks. The weekly keepalive still runs.
 To restore a build, run **Sync and deploy PDF Viewer** on main with its `rollback_to` build ID.
 Restoring an adapter 1 build also restores its original OCR runtime without models.
 Keep updates paused to stay on that build. Manual runs still work.
 
 GitHub can [disable scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
 after 60 days of repository inactivity. Each weekly run requests re-enablement without
-creating a commit, even while updates are paused. This is best effort. If scheduling stops
+creating a commit. GitHub does not guarantee that this resets the inactivity timer. If scheduling stops
 due to inactivity, open **Actions → Sync and deploy PDF Viewer → Enable workflow**.
 
 A failed live check may leave the new build online. Recovery is manual. Use `force=true`

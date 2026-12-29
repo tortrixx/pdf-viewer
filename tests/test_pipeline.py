@@ -690,13 +690,15 @@ class WorkflowGuardrailTests(unittest.TestCase):
 
     def test_scheduled_updates_can_be_paused_without_blocking_manual_runs(self) -> None:
         plan_block = self.text[self.text.index("      - name: Decide rollback / sync / skip"):self.text.index("      - name: Install Playwright")]
-        self.assertIn("AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}", plan_block)
+        setup = self.text.split("  build-and-test:", 1)[1].split("      - name: Decide rollback", 1)[0]
+        self.assertIn("PAUSED: ${{ github.event_name == 'schedule' && vars.AUTO_UPDATE == 'false' }}", setup)
+        for step in setup.split("      - name: ")[1:]:
+            self.assertIn("if: env.PAUSED != 'true'", step)
         rollback = plan_block.index('if [ -n "$ROLLBACK_TO" ]')
-        pause = plan_block.index('if [ "$GITHUB_EVENT_NAME" = "schedule" ]')
+        pause = plan_block.index('if [ "$PAUSED" = "true" ]')
         check = plan_block.index("scripts/sync.py check")
         self.assertLess(rollback, pause)
         self.assertLess(pause, check)
-        self.assertIn('"$auto_update" = "false"', plan_block)
         self.assertIn("skip_kind=auto-update-paused", plan_block)
         self.assertIn("manual workflow_dispatch remains available", plan_block)
         self.assertIn("Automatic update paused", self.text)

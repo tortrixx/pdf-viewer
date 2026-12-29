@@ -61,6 +61,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      PAUSED: ${{ github.event_name == 'schedule' && vars.AUTO_UPDATE == 'false' }}
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       build_id: ${{ steps.candidate.outputs.build_id }}
@@ -68,22 +70,26 @@ jobs:
       upstream_build: ${{ steps.candidate.outputs.upstream_build }}
     steps:
       - name: Check out this repository
+        if: env.PAUSED != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
+        if: env.PAUSED != 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.8"
           enable-cache: false
 
       - name: Create Python 3.13 virtual environment
+        if: env.PAUSED != 'true'
         run: |
           export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
           uv venv .venv --python 3.13
 
       - name: Run offline pipeline tests (update decisions, sync guards, rollback)
+        if: env.PAUSED != 'true'
         run: .venv/bin/python -m unittest discover -s tests -v
 
       - name: Decide rollback / sync / skip
@@ -91,7 +97,6 @@ jobs:
         env:
           ROLLBACK_TO: ${{ inputs.rollback_to }}
           FORCE: ${{ inputs.force }}
-          AUTO_UPDATE: ${{ vars.AUTO_UPDATE }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -116,8 +121,7 @@ jobs:
             echo "rollback_asset=$asset" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          auto_update="$(printf '%s' "$AUTO_UPDATE" | tr '[:upper:]' '[:lower:]')"
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$auto_update" = "false" ]; then
+          if [ "$PAUSED" = "true" ]; then
             {
               echo "mode=skip"
               echo "skip_kind=auto-update-paused"
@@ -284,7 +288,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      actions: read
       contents: read
       pages: write
       id-token: write
@@ -397,7 +400,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      actions: read
       contents: write
     steps:
       - name: Check out archive scripts
