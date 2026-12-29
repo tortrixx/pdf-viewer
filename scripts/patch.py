@@ -260,7 +260,7 @@ def apply_adaptation(site_in: Path, upstream_meta: dict, out: Path, repo_root: P
     temp = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=str(out.parent.resolve())))
     try:
         shutil.copytree(site_in, temp, dirs_exist_ok=True, symlinks=True)
-        snippet = core.ocr_snippet(e["path"] for e in old_entries)
+        snippet = core.ocr_snippet(temp)
         _apply_patches(temp, repo_root, snippet)
 
         new_index_text = _read_text(temp / "index.html")

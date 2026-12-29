@@ -203,12 +203,16 @@ def make_upstream(
         "locales/en.bin": b"locale-bytes",
         "plugins/plugins.js": "export {};\n".encode(),
         "sign/sign.js": "export {};\n".encode(),
-        "snippets/reader-desktop-test/inline2.js": b"loading = import(new URL('./ocr/ocr-bridge.js', document.baseURI).href)\n",
+        "snippets/reader-desktop-test/inline2.js": b"export function takeWebAsset(name) {}\n",
+        "snippets/reader-desktop-test/inline3.js": (
+            b"export function readerOcrLoad() {\n"
+            b"  loading = import(new URL('./ocr/ocr-bridge.js', document.baseURI).href)\n}\n"
+        ),
         "spell.0123456789ab.wasm": b"\x00asm\x01\x00\x00\x00spell",
         wasm_path: wasm,
     })
     if break_ocr:
-        files[core.ocr_snippet(files)] = b"export function readerOcrLoad() {}"
+        files["snippets/reader-desktop-test/inline3.js"] = b"export function readerOcrLoad() {}"
     page_pre = (
         INDEX_HTML.replace("%WASM_BYTES%", str(len(wasm)))
         .replace("%WASM_PATH%", "./" + wasm_path)

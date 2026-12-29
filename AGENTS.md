@@ -75,7 +75,8 @@ Anchors and intended edits:
   `google-client-id` meta must remain empty; `patch.py` refuses a non-empty upstream value and
   `verify.py` re-asserts it. Enabling Drive is out of scope and would require a deliberate fork
   with your own OAuth client plus matching verification/test changes.
-- Keep the WASM imports in `snippets/reader-desktop-*/inline2.js`. Replace exactly one
+- Locate the unique desktop `inline*.js` binding by the literal `export function readerOcrLoad() {`
+  declaration. Module numbers differ across releases. Keep the WASM imports and replace exactly one
   dynamic OCR import with a local rejection handled by its existing `loadFailed` catch.
   Never load the bridge, worker, side WASM or model URLs. Check the event path and scan
   rendering when the upstream binding changes. Static verification reverses the edit

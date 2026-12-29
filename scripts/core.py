@@ -311,8 +311,13 @@ def manifest_digest(entries: list[dict]) -> str:
     return h.hexdigest()
 
 
-def ocr_snippet(paths) -> str:
-    matches = [p for p in paths if p.startswith("snippets/reader-desktop-") and p.endswith("/inline2.js")]
+def ocr_snippet(site: Path) -> str:
+    # wasm-bindgen renumbers inline modules when unrelated bindings are added.
+    matches = [
+        path.relative_to(site).as_posix()
+        for path in site.glob("snippets/reader-desktop-*/inline*.js")
+        if b"export function readerOcrLoad() {" in path.read_bytes()
+    ]
     if len(matches) != 1:
         raise IntegrityError("expected one desktop OCR binding, review upstream snippets")
     return matches[0]

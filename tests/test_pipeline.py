@@ -358,7 +358,7 @@ class PatchTests(FixtureCase):
         self.assertFalse((site / "ocr").exists())
         self.assertNotIn("extras", version["integrity"])
         self.assertNotIn("extras_sha256", version["upstream"])
-        self.assertIn(core.ocr_snippet(tree), version["adapter"]["modified"])
+        self.assertIn("snippets/reader-desktop-test/inline3.js", version["adapter"]["modified"])
         self.assertEqual((raw / "pwa.js").read_bytes(), tree["pwa.js"])
         self.assertEqual((raw / "index.html").read_bytes(), tree["index.html"])
 
